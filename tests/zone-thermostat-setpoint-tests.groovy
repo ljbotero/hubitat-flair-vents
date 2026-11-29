@@ -147,6 +147,23 @@ class ZoneThermostatSetpointSpec extends Specification {
     evaluationFor('room-2').setpoint == 23.3G
   }
 
+  def 'an idle zone takes its setpoint from its last conditioning direction'() {
+    given:
+    Map zones = twoZones()
+    zones.upstairs.dabV2Cycle = [lastActiveMode: 'heating']
+    def script = buildScript([
+      thermostat1: fakeThermostat(24, 20, 'cooling'),
+      zoneThermostat_upstairs: fakeThermostat(22, 18, 'idle')
+    ], zones)
+
+    when:
+    script.runDabV2ZonedEvaluate()
+
+    then:
+    evaluationFor('room-2').action == 'idle'
+    evaluationFor('room-2').setpoint == 18.7G
+  }
+
   @Unroll
   def 'single default zone (flat path) uses #expectedSource'() {
     setup:

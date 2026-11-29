@@ -857,19 +857,26 @@ private getZoneThermostat(String zoneId) {
 
 // Setpoint of `thermostat`, or of the master thermostat when none is supplied.
 def getThermostatSetpoint(String hvacMode, thermostat = null) {
-  def source = thermostat ?: settings?.thermostat1
-  BigDecimal setpoint = hvacMode == COOLING ?
-      ((source?.currentValue('coolingSetpoint') ?: 0) - SETPOINT_OFFSET) :
-      ((source?.currentValue('heatingSetpoint') ?: 0) + SETPOINT_OFFSET)
-  setpoint = setpoint ?: source?.currentValue('thermostatSetpoint')
-  if (!setpoint) {
+  if (hvacMode != HEATING && hvacMode != COOLING) { return null }
+  def source = thermostat != null ? thermostat : settings?.thermostat1
+  def raw = source?.currentValue(hvacMode == HEATING ? 'heatingSetpoint' : 'coolingSetpoint')
+  if (!isDabV2UsableNumber(raw)) { raw = source?.currentValue('thermostatSetpoint') }
+  if (!isDabV2UsableNumber(raw)) {
     logError 'Thermostat has no setpoint property, please choose a valid thermostat'
-    return setpoint
+    return null
   }
+  BigDecimal setpoint = new BigDecimal(raw.toString().trim())
+  setpoint += hvacMode == HEATING ? SETPOINT_OFFSET : -SETPOINT_OFFSET
   if (settings.thermostat1TempUnit == '2') {
     setpoint = convertFahrenheitToCentigrade(setpoint)
   }
   return setpoint
+}
+
+private String dabV2SetpointDirection(String mode, Map prevCycle) {
+  if (isDabV2BalancingAction(mode)) { return mode }
+  String lastMode = prevCycle?.lastActiveMode ?: prevCycle?.mode
+  return isDabV2BalancingAction(lastMode) ? lastMode : null
 }
 
 def roundBigDecimal(BigDecimal number, int scale = 3) {
@@ -2237,19 +2244,17 @@ def runDabV2BalanceEvaluate() {
     def thermostat = getZoneThermostat('default')
     def action = thermostatEvaluateAction(thermostat)
     String mode = resolveDabV2HvacAction(action)
-    // Setpoint is always read in the active conditioning direction; idle/fan
-    // zones still need it for the bounded pre-adjust trigger (R10.8).
-    String setpointMode = (mode == HEATING) ? HEATING : COOLING
-    BigDecimal setpointC = getThermostatSetpoint(setpointMode, thermostat)
-    if (setpointC == null) { return }
-
-    List roomData = gatherDabV2ZoneRoomData(ventsByRoomId, mode)
     Map prevCycle = (atomicState?.dabV2Cycle in Map) ? (Map) atomicState.dabV2Cycle : null
+    String setpointMode = dabV2SetpointDirection(mode, prevCycle)
+    BigDecimal setpointC = getThermostatSetpoint(setpointMode, thermostat)
+    prevCycle = dabV2ValidateCycleAnchor(prevCycle, setpointC, owner.generation)
+    List roomData = setpointC == null ? gatherDabV2SafetyRoomData(ventsByRoomId) :
+      gatherDabV2ZoneRoomData(ventsByRoomId, setpointMode)
 
     Map ctxInputs = buildDabV2ContextInputs()
     Map zoneResult = evaluateDabV2Zone(roomData, setpointC, action, null, ctxInputs, prevCycle)
     if (!ownsDabV2Sequence(owner)) { return }
-    atomicState.dabV2Cycle = dabV2CycleSnapshot(zoneResult)
+    atomicState.dabV2Cycle = dabV2CycleSnapshot(zoneResult, setpointC, owner.generation)
     zoneResult.dispatchContext = dabV2DispatchContext(owner, 'flat', null, zoneResult.cycleId)
     dispatchDabV2Targets(zoneResult, roomData)
     publishDabV2Diagnostics(zoneResult, roomData, loadDabV2Model(), setpointC)
@@ -2374,9 +2379,17 @@ private void finishDabV2Sequence(Map owner) {
   }
 }
 
-private Map dabV2CycleSnapshot(Map result) {
+private Map dabV2ValidateCycleAnchor(Map previous, BigDecimal setpointC, generation) {
+  if (previous?.anchorTargets == null) { return previous }
+  if (previous.setpointC == setpointC && previous.generation == generation) { return previous }
+  // A different target or vent configuration calls for a new comfort plan.
+  return previous + [anchorTargets: null, targets: null, mode: null]
+}
+
+private Map dabV2CycleSnapshot(Map result, BigDecimal setpointC, generation) {
   return [mode: result.mode, cycleId: result.cycleId, lastActiveMode: result.lastActiveMode,
-    anchorTargets: result.anchorTargets, idleSinceMs: result.idleSinceMs, predictedSpreadC: result.predictedSpreadC]
+    anchorTargets: result.anchorTargets, idleSinceMs: result.idleSinceMs, predictedSpreadC: result.predictedSpreadC,
+    missingSetpointAction: result.missingSetpointAction, setpointC: setpointC, generation: generation]
 }
 
 private Map dabV2DispatchContext(Map owner, String scope, String zoneId, cycleId) {
@@ -2436,15 +2449,14 @@ private void evaluateDabV2ZoneById(String zoneId) {
       // circulation path as the canonical 'fan only' action.
       def action = thermostatEvaluateAction(thermostat)
       String mode = resolveDabV2HvacAction(action)
-      // Setpoint is read in the active conditioning direction (idle/fan zones
-      // still need it for the bounded pre-adjust trigger).
-      String setpointMode = (mode == HEATING) ? HEATING : COOLING
+      Map prevCycle = (zone?.dabV2Cycle in Map) ? (Map) zone.dabV2Cycle : null
+      String setpointMode = dabV2SetpointDirection(mode, prevCycle)
       BigDecimal setpointC = getThermostatSetpoint(setpointMode, thermostat)
-      if (setpointC != null) {
-        List roomData = gatherDabV2ZoneRoomData(zoneVentsByRoomId, mode)
-        if (roomData) {
+      prevCycle = dabV2ValidateCycleAnchor(prevCycle, setpointC, owner.generation)
+      List roomData = setpointC == null ? gatherDabV2SafetyRoomData(zoneVentsByRoomId) :
+        gatherDabV2ZoneRoomData(zoneVentsByRoomId, setpointMode)
+      if (roomData) {
           Map ctxInputs = buildDabV2ContextInputs()
-          Map prevCycle = (zone?.dabV2Cycle in Map) ? (Map) zone.dabV2Cycle : null
           // Floor THIS zone on its OWN safetyFloorPct (read from its own slice)
           // so sfApply enforces the zone's own floor over only its own vents —
           // no cross-zone airflow accumulator (R2.10/R2.11/R8.3).
@@ -2453,7 +2465,7 @@ private void evaluateDabV2ZoneById(String zoneId) {
           // Persist this zone's OWN cycle bookkeeping under its OWN slice so one
           // zone's cycle state never bleeds into another's.
           if (!ownsDabV2Sequence(owner)) { return }
-          zone.dabV2Cycle = dabV2CycleSnapshot(zoneResult)
+          zone.dabV2Cycle = dabV2CycleSnapshot(zoneResult, setpointC, owner.generation)
           zones[zoneId] = zone
           state.zones = zones
           zoneResult.dispatchContext = dabV2DispatchContext(owner, 'zone', zoneId, zoneResult.cycleId)
@@ -2462,7 +2474,6 @@ private void evaluateDabV2ZoneById(String zoneId) {
           // zone's OWN model. Per-room devices are room-keyed so zones coexist;
           // the single summary device reflects the most recently evaluated zone.
           publishDabV2Diagnostics(zoneResult, roomData, model, setpointC)
-        }
       }
     }
   } finally {
@@ -2470,6 +2481,35 @@ private void evaluateDabV2ZoneById(String zoneId) {
     // no-op cycle this keeps the slice stamped at schema v2.
     if (ownsDabV2Sequence(owner) && dabV2ZoneExists(zoneId)) { saveDabV2Model(zoneId, model) }
   }
+}
+
+// Safety and circulation still need ownership, aperture, and activity when
+// there is no temperature target. They do not depend on room temperature.
+private List gatherDabV2SafetyRoomData(Map ventsByRoomId) {
+  List rooms = []
+  for (entry in (ventsByRoomId ?: [:]).entrySet()) {
+    if (entry.key == null) { continue }
+    List ids = entry.value instanceof List ? entry.value : [entry.value]
+    List available = []
+    boolean active = true
+    BigDecimal currentOpen = null
+    for (ventId in ids) {
+      def vent = getChildDevice(ventId)
+      if (vent == null) { continue }
+      if (available.isEmpty()) {
+        active = coerceBoolean(vent.currentValue('room-active'), true)
+      }
+      def raw = vent.currentValue('percent-open')
+      BigDecimal aperture = isDabV2UsableNumber(raw) ? (raw as BigDecimal) : 0.0G
+      if (currentOpen == null || aperture < currentOpen) { currentOpen = aperture }
+      available.add(ventId)
+    }
+    if (available) {
+      rooms << [roomId: entry.key.toString(), ventIds: available, active: active,
+        currentOpen: currentOpen]
+    }
+  }
+  return rooms
 }
 
 // Build a room-id -> [ventIds] map restricted to ONLY the given commandable vent
@@ -2736,9 +2776,9 @@ Map resolveDabV2CycleAnchor(prevMode, String newMode, prevCycleId) {
 // Context_Mapper's bounded secondary multipliers to the learned rate.
 List gatherDabV2RoomInputs(List roomData, String mode, BigDecimal setpointC, ctx = null) {
   List inputs = []
-  if (!roomData) { return inputs }
+  if (!roomData || setpointC == null) { return inputs }
   boolean heating = (mode == HEATING)
-  BigDecimal sp = (setpointC ?: 0) as BigDecimal
+  BigDecimal sp = setpointC
   roomData.each { rd ->
     if (rd == null) { return }
     if (!isDabV2UsableNumber(rd.tempC)) { return }   // R21.2 — exclude, no crash
@@ -2945,8 +2985,8 @@ boolean dabV2PreAdjustDwellMet(Map prevCycle, Long nowMs, int dwellMin) {
 // setpoint (temp >= setpoint - triggerC); while heating, as it cools back toward
 // the setpoint (temp <= setpoint + triggerC).
 boolean dabV2WithinPreAdjustTrigger(List roomData, BigDecimal setpointC, String mode, BigDecimal triggerC) {
-  if (!roomData) { return false }
-  BigDecimal sp = (setpointC ?: 0) as BigDecimal
+  if (!roomData || setpointC == null) { return false }
+  BigDecimal sp = setpointC
   BigDecimal tol = (triggerC ?: 0) as BigDecimal
   boolean heating = (mode == HEATING)
   return roomData.any { rd ->
@@ -3018,7 +3058,10 @@ private Map dabV2IdleFloorRequiredResult(List roomData, BigDecimal setpointC,
     String mode, Map cfg, Map ctxInputs, Map idleResult) {
   String m = (mode == HEATING || mode == COOLING) ? mode : COOLING
   def ctx = dabV2ContextFrom(ctxInputs)
-  List rooms = gatherDabV2RoomInputs(roomData, m, setpointC, ctx)
+  // Neutral priority makes active rooms eligible for floor correction when no
+  // temperature error is available. This path never sends a comfort move.
+  List rooms = setpointC == null ? (roomData ?: []).collect { it + [signedErrorC: 1.0G] } :
+    gatherDabV2RoomInputs(roomData, m, setpointC, ctx)
   def settings = dabV2AllocSettings(cfg, dabV2InactiveAirflow(rooms))
   Map currentTargets = [:]
   rooms.each { r ->
@@ -3138,6 +3181,10 @@ Map evaluateDabV2Zone(List roomData, BigDecimal setpointC, action,
   Map cfg = config ?: getDabV2Config()
   String mode = resolveDabV2HvacAction(action)
   Long evalNow = (nowMs != null ? nowMs : now()) as Long
+  if (setpointC == null) { return dabV2MissingSetpointResult(action, roomData, cfg, ctxInputs, prevCycle, evalNow) }
+  if (prevCycle?.missingSetpointAction != null) {
+    prevCycle = prevCycle + [mode: null, idleSinceMs: null, anchorTargets: null]
+  }
   if (!isDabV2BalancingAction(mode)) {
     // R6 fan-only / circulation awareness (off by default, R6.9). When enabled
     // and the thermostat reports a circulation operating state, open the zone's
@@ -3165,7 +3212,7 @@ Map evaluateDabV2Zone(List roomData, BigDecimal setpointC, action,
   def settings = dabV2AllocSettings(cfg, dabV2InactiveAirflow(rooms))
 
   // Allocator -> group-normalize -> Safety_Floor (single choke point, R6.5).
-  def alloc = allocAllocate(rooms, (setpointC ?: 0), mode, settings, null)
+  def alloc = allocAllocate(rooms, setpointC, mode, settings, null)
   Map normalized = dabV2GroupNormalize(alloc.targets, settings.granularity)
   // R7.4 minimum vent opening, applied BEFORE the final sfApply so the documented
   // precedence holds: safety floor > inactive-room close > configured minimum
@@ -3195,6 +3242,30 @@ Map evaluateDabV2Zone(List roomData, BigDecimal setpointC, action,
           // to decide reuse (R10.7).
           lastActiveMode: mode, idleSinceMs: null, anchorTargets: safeTargets,
           inactiveClosed: dabV2InactiveClosed(roomData, coerceBoolean(cfg.closeInactiveRooms, true))]
+}
+
+private Map dabV2MissingSetpointResult(action, List roomData, Map cfg, Map ctxInputs, Map prevCycle, Long evalNow) {
+  String rawAction = action?.toString()?.trim()?.toLowerCase()
+  String disposition = rawAction in ['idle', 'fan only'] ? rawAction : 'fail open'
+  Map idleResult = dabV2IdleZoneResult(prevCycle, evalNow)
+  idleResult.missingSetpointAction = disposition
+  idleResult.anchorTargets = null
+  if (prevCycle?.missingSetpointAction != disposition) { idleResult.cycleId = (idleResult.cycleId as Long) + 1L }
+  if (dabv2DetectCirculation(rawAction, null)) {
+    Map circ = dabV2CirculationResult(rawAction, roomData, null, cfg, ctxInputs, idleResult)
+    if (circ != null) { return circ + [missingSetpointAction: disposition, anchorTargets: null] }
+  }
+  if (rawAction in ['idle', 'fan only']) {
+    Map floorOnly = dabV2IdleFloorRequiredResult(roomData, null, idleResult.lastActiveMode as String, cfg, ctxInputs, idleResult)
+    return floorOnly ?: idleResult
+  }
+
+  Map targets = [:]
+  for (room in (roomData ?: [])) {
+    if (room?.roomId != null) { targets[room.roomId] = MAX_PERCENTAGE_OPEN }
+  }
+  return idleResult + [balancing: !targets.isEmpty(), safetyOnly: true, targets: targets,
+    floorRequiredRooms: new LinkedHashSet(targets.keySet())]
 }
 
 // Short-cycle reuse result (R10.7). Returns the prior cycle's ANCHORED targets —
@@ -6281,6 +6352,7 @@ def thermostat1ChangeTemp(evt) {
   def heatingSetpoint = settings?.thermostat1?.currentValue('heatingSetpoint') ?: 0
   String hvacMode = calculateHvacMode(temp, coolingSetpoint, heatingSetpoint)
   def thermostatSetpoint = getThermostatSetpoint(hvacMode)
+  if (!isDabV2UsableNumber(temp) || thermostatSetpoint == null) { return }
   
   // Apply hysteresis to prevent frequent cycling
   def lastSignificantTemp = atomicState.lastSignificantTemp ?: temp
@@ -6444,6 +6516,7 @@ def evaluateRebalancingVents() {
   def ventIdsByRoomId = atomicState.ventsByRoomId
   String hvacMode = atomicState.thermostat1State?.mode
   def setPoint = getThermostatSetpoint(hvacMode)
+  if (setPoint == null) { return }
 
   ventIdsByRoomId.each { roomId, ventIds ->
     for (ventId in ventIds) {
@@ -6557,8 +6630,9 @@ def finalizeRoomStates(data) {
           log "New rate for ${roomName} is ${newRate}", 3
           
           // Check if room is already at or beyond setpoint
-          def isAtSetpoint = hasRoomReachedSetpoint(data.hvacMode, 
-              getThermostatSetpoint(data.hvacMode), currentTemp)
+          def setpoint = getThermostatSetpoint(data.hvacMode)
+          if (setpoint == null) { continue }
+          def isAtSetpoint = hasRoomReachedSetpoint(data.hvacMode, setpoint, currentTemp)
           
           if (isAtSetpoint && currentRate > 0) {
             // Room is already at setpoint - maintain last known efficiency
@@ -6642,7 +6716,7 @@ def initializeRoomStates(String hvacMode) {
   if (!atomicState.ventsByRoomId) { return }
   
   BigDecimal setpoint = getThermostatSetpoint(hvacMode)
-  if (!setpoint) { return }
+  if (setpoint == null) { return }
   Map automation = [strategy: STRATEGY_LEGACY, generation: dabV2ConfigGeneration(),
     cycleId: atomicState?.thermostat1State?.cycleId]
   atomicStateUpdate('thermostat1State', 'startedCycle', now())
