@@ -18,14 +18,21 @@ jobs:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           fetch-depth: 0
+          ref: ${{ github.sha }}
           persist-credentials: false
       - name: Check release tooling
         run: python3 -m unittest discover -s tools -p test_release_beta.py
       - name: Prepare the beta candidate
-        if: github.event_name == 'push'
         env:
-          BASE_SHA: ${{ github.event.before }}
-        run: python3 tools/release_beta.py prepare --base "$BASE_SHA" --notes-file "$RUNNER_TEMP/release-notes.md"
+          PUSH_BASE: ${{ github.event.before }}
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            # Test the merge candidate against its actual base parent.
+            base=$(git rev-parse HEAD^1)
+          else
+            base=$PUSH_BASE
+          fi
+          python3 tools/release_beta.py prepare --base "$base" --notes-file "$RUNNER_TEMP/release-notes.md"
       - uses: actions/setup-java@c1e323688fd81a25caa38c78aa6df2d33d3e20d9 # v4.8.0
         with:
           distribution: temurin
@@ -58,6 +65,7 @@ jobs:
         with:
           fetch-depth: 0
           ref: ${{ github.sha }}
+          persist-credentials: false
       - name: Prepare the tested beta
         id: beta
         env:
@@ -69,4 +77,6 @@ jobs:
           VERSION: ${{ steps.beta.outputs.version }}
           BUNDLE: ${{ steps.beta.outputs.bundle }}
           NEEDS_COMMIT: ${{ steps.beta.outputs.needs_commit }}
-        run: bash .github/scripts/publish-beta.sh
+        run: |
+          gh auth setup-git --hostname github.com
+          bash .github/scripts/publish-beta.sh

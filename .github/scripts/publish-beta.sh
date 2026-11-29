@@ -48,11 +48,11 @@ if git show-ref --verify --quiet "$tag_ref"; then
     exit 1
   fi
 else
-  if [[ "$main_commit" != "$source_commit" ]]; then
-    echo "Main advanced from tested commit $source_commit to $main_commit. Publish the newer merge instead." >&2
-    exit 1
-  fi
   if [[ "$NEEDS_COMMIT" == true ]]; then
+    if [[ "$main_commit" != "$source_commit" ]]; then
+      echo "Main advanced from tested commit $source_commit to $main_commit. Publish the newer merge instead." >&2
+      exit 1
+    fi
     git -c user.name='github-actions[bot]' \
       -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
       commit -m "chore(release): publish beta $VERSION [skip ci]"
@@ -61,6 +61,12 @@ else
     # token prevents the resulting push from triggering this workflow again.
     git push --atomic origin HEAD:refs/heads/main "$tag_ref"
   else
+    # HPM already received this prepared bundle when the source landed on main.
+    # Announce the same tested commit even if a later merge advanced main.
+    if ! git merge-base --is-ancestor "$source_commit" "$main_commit"; then
+      echo "Tested prepared beta commit $source_commit is no longer on main" >&2
+      exit 1
+    fi
     git tag "$tag"
     git push origin "$tag_ref"
   fi

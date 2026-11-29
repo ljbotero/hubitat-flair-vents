@@ -139,6 +139,14 @@ def prepare(base, notes_file):
     if current not in (previous, version):
         raise ValueError(f"Expected beta {previous} or {version} for this update, found {current}")
     published_on, section = read_changelog(version)
+    check_manifest(base_manifest)
+    previous_archive = Path("bundles") / bundle_name(previous)
+    published_bundle = subprocess.check_output(  # nosec B603
+        [git, "show", f"{base}:{previous_archive.as_posix()}"], cwd=ROOT,
+    )
+    if (ROOT / previous_archive).read_bytes() != published_bundle:
+        raise ValueError(f"Refusing to change published beta bundle {previous_archive.name}")
+
     archive = ROOT / "bundles" / bundle_name(version)
     needs_commit = current == previous
     if needs_commit:
@@ -163,6 +171,8 @@ def prepare(base, notes_file):
             check=True,
         )
     check_manifest(manifest)
+    if manifest.get("dateReleased") != published_on:
+        raise ValueError("HPM release date must match the beta changelog")
     check_constants(manifest)
     verify_bundle(version, archive)
     notes_file.write_text(section + "\n", encoding="utf-8")

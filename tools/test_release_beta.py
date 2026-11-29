@@ -48,6 +48,8 @@ class BetaReleaseTest(unittest.TestCase):
         self.changelog.write_text("# Changelog\n", encoding="utf-8")
         self.notes = self.root / "notes.md"
         self.bundle = self.home / "bundles" / "flair-vents.v0.242.zip"
+        self.published_bundle = self.bundle.with_name("flair-vents.v0.241.zip")
+        self.run_cli(sys.executable, "-X", "utf8", "tools/build_bundle.py", "--version", "0.241")
         self.run_cli(self.git, "init", "-b", "main")
         self.run_cli(self.git, "add", ".")
         self.run_cli(
@@ -111,6 +113,20 @@ class BetaReleaseTest(unittest.TestCase):
         with self.app.open("a", encoding="utf-8") as source:
             source.write("\n// Changed after packaging\n")
         self.assertIn("differs from the release sources", self.prepare(success=False))
+
+    def test_current_hpm_beta_cannot_be_replaced_under_the_same_url(self):
+        self.add_release_notes()
+        self.published_bundle.write_bytes(b"replacement")
+        self.assertIn("Refusing to change published beta bundle", self.prepare(success=False))
+        self.assertFalse(self.bundle.exists())
+
+    def test_prebuilt_manifest_date_must_match_changelog(self):
+        self.add_release_notes()
+        self.prepare()
+        manifest = json.loads(self.manifest.read_text(encoding="utf-8"))
+        manifest["dateReleased"] = "2026-11-28"
+        self.manifest.write_text(json.dumps(manifest), encoding="utf-8")
+        self.assertIn("HPM release date must match", self.prepare(success=False))
 
     def test_gradle_xml_controls_publishing_gate(self):
         command = [sys.executable, "tools/check_test_results.py"]
