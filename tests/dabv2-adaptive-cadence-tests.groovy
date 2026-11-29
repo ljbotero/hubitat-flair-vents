@@ -41,6 +41,7 @@ class Dabv2AdaptiveCadenceTest extends Specification {
   private Map stateMap
   private Map atomicStateMap
   private List runInCalls
+  private List runInMillisCalls
 
   // A thermostat fake whose reported operating state is controllable.
   private Object fakeThermostat(String operatingState) {
@@ -56,11 +57,13 @@ class Dabv2AdaptiveCadenceTest extends Specification {
     stateMap = state
     atomicStateMap = atomic
     runInCalls = []
+    runInMillisCalls = []
     AppExecutor executorApi = Mock {
       _ * getState() >> stateMap
       _ * getAtomicState() >> atomicStateMap
       _ * getLog() >> log
       _ * runIn(_, _, _) >> { d, h, o -> runInCalls << [delay: d, handler: h, opts: o] }
+      _ * runInMillis(_, _) >> { d, h -> runInMillisCalls << [delay: d, handler: h] }
     }
     def sandbox = new HubitatAppSandbox(APP_FILE)
     def script = sandbox.run('api': executorApi,
@@ -240,5 +243,29 @@ class Dabv2AdaptiveCadenceTest extends Specification {
     def all = runInCalls.findAll { it.handler == 'dabV2EvaluateTick' }
     all.size() == 2
     all[1].delay == 600
+  }
+
+  def 'balance evaluates promptly without arming legacy commands or disturbing historical cycle state'() {
+    given:
+    def script = buildScript([controlStrategy: 'balance'], [:],
+      [cycleSeq: 42L, ventsByRoomId: ['room-1': ['vent-1']]])
+    int evaluations = 0
+    script.metaClass.updateDevicePollingInterval = { Object... args -> }
+    script.metaClass.selectAndRunDabV2Evaluate = { -> evaluations++ }
+
+    when:
+    script.thermostat1ChangeStateHandler([value: 'heating'])
+    script.runPromptDabV2Evaluate()
+    script.initializeRoomStates('heating')
+    script.evaluateRebalancingVents()
+    script.reBalanceVents()
+    script.finalizeRoomStates([cycleId: 42L])
+
+    then:
+    runInMillisCalls*.handler == ['runPromptDabV2Evaluate']
+    evaluations == 1
+    atomicStateMap.cycleSeq == 42L
+    !atomicStateMap.containsKey('thermostat1State')
+    !atomicStateMap.containsKey('maxHvacRunningTime')
   }
 }

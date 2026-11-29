@@ -726,6 +726,9 @@ def initialize() {
     }
   }
   
+  if (!settings?.dabEnabled || !isLegacyDabSelected()) {
+    stopLegacyDabJobs()
+  }
   if (settings.thermostat1) {
     subscribe(settings.thermostat1, 'thermostatOperatingState', thermostat1ChangeStateHandler)
     subscribe(settings.thermostat1, 'temperature', thermostat1ChangeTemp)
@@ -735,11 +738,15 @@ def initialize() {
     // idle cadence tick; the handler gates on dabEnabled + circulationEnabled
     // and debounces short bursts (R6.7/R6.8).
     subscribe(settings.thermostat1, 'thermostatFanMode', thermostat1FanModeHandler)
-    def temp = settings.thermostat1?.currentValue('temperature') ?: 0
-    def coolingSetpoint = settings.thermostat1?.currentValue('coolingSetpoint') ?: 0
-    def heatingSetpoint = settings.thermostat1?.currentValue('heatingSetpoint') ?: 0
-    String hvacMode = calculateHvacMode(temp, coolingSetpoint, heatingSetpoint)
-    runInMillis(INITIALIZATION_DELAY_MS, 'initializeRoomStates', [data: hvacMode])
+    if (settings?.dabEnabled && isLegacyDabSelected()) {
+      def temp = settings.thermostat1.currentValue('temperature') ?: 0
+      def coolingSetpoint = settings.thermostat1.currentValue('coolingSetpoint') ?: 0
+      def heatingSetpoint = settings.thermostat1.currentValue('heatingSetpoint') ?: 0
+      String hvacMode = calculateHvacMode(temp, coolingSetpoint, heatingSetpoint)
+      runInMillis(INITIALIZATION_DELAY_MS, 'initializeRoomStates', [data: hvacMode])
+    } else if (settings?.dabEnabled && isDabV2Selected()) {
+      runInMillis(INITIALIZATION_DELAY_MS, 'runPromptDabV2Evaluate')
+    }
     
     // Set initial polling based on current thermostat state
     def currentThermostatState = settings.thermostat1?.currentValue('thermostatOperatingState')
@@ -986,7 +993,15 @@ Map dabV2ControlStrategyOptions() {
 // True iff the registered strategy is the DAB v2 `balance` strategy. Used by the
 // evaluate loop to pick the target-computation path (R5.6).
 boolean isDabV2BalanceStrategy() {
+  return isDabV2Selected()
+}
+
+private boolean isDabV2Selected() {
   return getDabV2ControlStrategy() == STRATEGY_BALANCE
+}
+
+private boolean isLegacyDabSelected() {
+  return getDabV2ControlStrategy() == STRATEGY_LEGACY
 }
 
 // Pure parity-gated default selector (R17.5 / R20.1). The new-install default is
@@ -6011,6 +6026,7 @@ Map dabV2BuildPerRoomTargetC(roomData, sharedSetpointC) {
 }
 
 def thermostat1ChangeTemp(evt) {
+  if (!settings?.dabEnabled || !isLegacyDabSelected()) { return }
   log "Thermostat changed temp to: ${evt.value}", 2
   def temp = settings?.thermostat1?.currentValue('temperature')
   def coolingSetpoint = settings?.thermostat1?.currentValue('coolingSetpoint') ?: 0
@@ -6072,6 +6088,15 @@ def thermostat1FanModeHandler(evt) {
 
 def thermostat1ChangeStateHandler(evt) {
   log "Thermostat changed state to: ${evt.value}", 3
+  if (!settings?.dabEnabled) { return }
+  if (isDabV2Selected()) {
+    boolean active = dabV2AnyThermostatActive([evt.value])
+    scheduleDabV2EvaluateCadence(active)
+    updateDevicePollingInterval(active ? POLLING_INTERVAL_ACTIVE : POLLING_INTERVAL_IDLE)
+    runInMillis(POST_STATE_CHANGE_DELAY_MS, 'runPromptDabV2Evaluate')
+    return
+  }
+  if (!isLegacyDabSelected()) { return }
   def hvacMode = evt.value in [PENDING_COOL, PENDING_HEAT] ? (evt.value == PENDING_COOL ? COOLING : HEATING) : evt.value
   switch (hvacMode) {
     case COOLING:
@@ -6132,7 +6157,20 @@ def thermostat1ChangeStateHandler(evt) {
   }
 }
 
+void runPromptDabV2Evaluate() {
+  if (settings?.dabEnabled && isDabV2Selected()) { selectAndRunDabV2Evaluate() }
+}
+
+private void stopLegacyDabJobs() {
+  unschedule('initializeRoomStates')
+  unschedule('finalizeRoomStates')
+  unschedule('evaluateRebalancingVents')
+  unschedule('reBalanceVents')
+  atomicState?.remove('thermostat1State')
+}
+
 def reBalanceVents() {
+  if (!settings?.dabEnabled || !isLegacyDabSelected()) { return }
   log 'Rebalancing Vents!!!', 3
   def params = [
     ventIdsByRoomId: atomicState.ventsByRoomId,
@@ -6147,7 +6185,7 @@ def reBalanceVents() {
 }
 
 def evaluateRebalancingVents() {
-  if (!atomicState.thermostat1State) { return }
+  if (!settings?.dabEnabled || !isLegacyDabSelected() || !atomicState.thermostat1State) { return }
   def ventIdsByRoomId = atomicState.ventsByRoomId
   String hvacMode = atomicState.thermostat1State?.mode
   def setPoint = getThermostatSetpoint(hvacMode)
@@ -6179,6 +6217,7 @@ def evaluateRebalancingVents() {
 }
 
 def finalizeRoomStates(data) {
+  if (!settings?.dabEnabled || !isLegacyDabSelected()) { return }
   // Cycle-identity guard (R21.7, F-01 / DC-3): a finalize scheduled for a cycle
   // that has since been superseded by a newer cycle must be a no-op, so a stale
   // pending finalize (e.g. across a rapid active -> idle -> active transition
@@ -6319,7 +6358,7 @@ def finalizeRoomStates(data) {
 }
 
 def recordStartingTemperatures() {
-  if (!atomicState.ventsByRoomId) { return }
+  if (!settings?.dabEnabled || !isLegacyDabSelected() || !atomicState.ventsByRoomId) { return }
   log "Recording starting temperatures for all rooms", 2
   atomicState.ventsByRoomId.each { roomId, ventIds ->
     ventIds.each { ventId ->
@@ -6343,7 +6382,7 @@ def recordStartingTemperatures() {
 }
 
 def initializeRoomStates(String hvacMode) {
-  if (!settings.dabEnabled) { return }
+  if (!settings?.dabEnabled || !isLegacyDabSelected()) { return }
   log "Initializing room states - hvac mode: ${hvacMode}", 3
   if (!atomicState.ventsByRoomId) { return }
   

@@ -40,7 +40,7 @@ class CycleFinalizeRaceTest extends Specification {
             Flags.AllowWritingToSettings,
             Flags.AllowReadingNonInputSettings
           ]
-  private static final AbstractMap USER_SETTINGS = ['dabEnabled': true, 'debugLevel': 0]
+  private static final AbstractMap USER_SETTINGS = ['dabEnabled': true, 'debugLevel': 0, 'controlStrategy': 'dab']
 
   // Harness shared across phases: a controllable clock, a captured scheduler,
   // and a single fake vent whose attributes back getRoomTemp / starting temps.

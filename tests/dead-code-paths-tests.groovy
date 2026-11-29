@@ -161,7 +161,7 @@ class DeadCodePathsTest extends Specification {
     }
     def sandbox = new HubitatAppSandbox(APP_FILE)
     def script = sandbox.run('api': executorApi, 'validationFlags': VALIDATION_FLAGS,
-      'userSettingValues': ['debugLevel': 1])
+      'userSettingValues': [debugLevel: 1, dabEnabled: true, controlStrategy: 'dab'])
     script.atomicState = [
       thermostat1State: [mode: 'cooling'],
       ventsByRoomId   : ['room1': ['vent-1']],
