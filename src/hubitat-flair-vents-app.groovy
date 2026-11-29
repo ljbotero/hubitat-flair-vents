@@ -713,6 +713,7 @@ def initialize() {
   // pre-v2 payload on load with no data loss and back-filling new metric/counter
   // fields with documented defaults (R12.1, R12.3, R13.5).
   loadDabV2Model()
+  invalidateDabV2Configuration()
   
   // Check if we need to auto-authenticate on startup
   if (settings?.clientId && settings?.clientSecret) {
@@ -1501,7 +1502,7 @@ def assignDeviceToZone(String deviceId, String zoneId) {
   zones.each { otherZoneId, otherZone ->
     if (otherZoneId != zoneId && otherZone instanceof Map) {
       if (otherZone.assignedVentIds instanceof List) {
-        ((List) otherZone.assignedVentIds).remove(deviceId)
+        if (((List) otherZone.assignedVentIds).remove(deviceId)) { otherZone.ventMembershipExplicit = true }
       }
       if (otherZone.assignedPuckIds instanceof List) {
         ((List) otherZone.assignedPuckIds).remove(deviceId)
@@ -1513,6 +1514,7 @@ def assignDeviceToZone(String deviceId, String zoneId) {
   Map zone = ensureZone(zoneId)
   List target = vent ? (List) zone.assignedVentIds : (List) zone.assignedPuckIds
   if (!target.contains(deviceId)) { target << deviceId }
+  if (vent) { zone.ventMembershipExplicit = true }
   return state.zones
 }
 
@@ -1571,6 +1573,7 @@ def addZoneFromUi() {
   zone.zoneName = rawName
   state.zones[zoneId] = zone
 
+  invalidateDabV2Configuration()
   scheduleDabV2ZoneEvaluations()
 
   try {
@@ -1604,17 +1607,27 @@ String generateZoneId(String name) {
   return candidate
 }
 
-// Arm one zone-scoped evaluate schedule per configured zone (R2.13/R2.14; design
-// §2.2/§5.4). Each zone's job is NAMED by its zone-suffixed id
-// `dabV2ZoneScheduleId(zoneId)` so it is individually addressable: the
-// zone-scoped teardown cancels exactly that zone via
-// `unschedule(dabV2ZoneScheduleId(zoneId))` and never cross-cancels another zone
-// or instance. overwrite:true keeps at most one pending job per zone. The
-// recurring adaptive cadence remains the single self-rescheduling global
-// `dabV2EvaluateTick` (WA-3: avoid a proliferation of recurring timers); these
-// per-zone jobs are (re)established on each lifecycle event and give the
-// zone-scoped teardown a concrete, per-zone handle to cancel.
+// Increment whenever settings are saved or zone topology is edited. A callback
+// carrying an older value cannot act on a removed or re-created zone.
+private Long dabV2ConfigGeneration() {
+  return (atomicState?.dabV2ConfigGeneration ?: 0L) as Long
+}
+
+private void invalidateDabV2Configuration() {
+  atomicState.dabV2ConfigGeneration = dabV2ConfigGeneration() + 1L
+  unschedule('runDabV2ZonedEvaluateChunk')
+  unschedule('runPromptDabV2Evaluate')
+}
+
+private boolean isDabV2CurrentGeneration(generation) {
+  return generation != null && generation == dabV2ConfigGeneration()
+}
+
+// Arm one lifecycle evaluation per explicit zone, or one flat evaluation.
+// All use a static Hubitat handler name and carry their scope as data.
 private void scheduleDabV2ZoneEvaluations() {
+  unschedule('runScheduledDabV2ZoneEvaluate')
+  if (!settings?.dabEnabled || !isDabV2Selected()) { return }
   Integer delaySec = (dabV2CadenceIntervalMin(false) * 60) as Integer
   // All zones share ONE static handler (runScheduledDabV2ZoneEvaluate) and carry
   // their zoneId in the scheduler `data` map, so NO dynamic per-zone handler
@@ -1623,24 +1636,35 @@ private void scheduleDabV2ZoneEvaluations() {
   // slowly (it routes every dynamic call in the class through the hook) — the
   // app could not be saved on-hub. Zone-scoped teardown reconciles by re-arming
   // the surviving zones rather than cancelling a per-zone-named job.
-  unschedule('runScheduledDabV2ZoneEvaluate')
-  getZoneIds().each { String zoneId ->
-    runIn(delaySec, 'runScheduledDabV2ZoneEvaluate', [overwrite: false, data: [zoneId: zoneId]])
+  Long generation = dabV2ConfigGeneration()
+  if (!dabV2HasExplicitZones()) {
+    runIn(delaySec, 'runScheduledDabV2ZoneEvaluate', [data: [scope: 'flat', generation: generation]])
+    return
+  }
+  for (String zoneId : getZoneIds()) {
+    runIn(delaySec, 'runScheduledDabV2ZoneEvaluate',
+      [overwrite: false, data: [zoneId: zoneId, generation: generation]])
   }
 }
 
-// Real body for a zone's scheduled evaluate. Hubitat invokes the static handler
-// `runScheduledDabV2ZoneEvaluate` and passes the scheduler `data` map, from which
-// we read the zoneId. Guarded on dabEnabled and isolated so one zone's transient
-// failure can never strand another (R2.7/R2.14).
+// Dispatch only through the current strategy, topology, and generation (R2.7/R2.14).
 void runScheduledDabV2ZoneEvaluate(Map data = null) {
-  String zoneId = (data instanceof Map) ? (data.zoneId as String) : null
-  if (!settings?.dabEnabled || zoneId == null) { return }
+  if (!settings?.dabEnabled || !isDabV2Selected() || !isDabV2CurrentGeneration(data?.generation)) { return }
+  if (data.scope == 'flat') {
+    if (!dabV2HasExplicitZones()) { runDabV2BalanceEvaluate() }
+    return
+  }
+  String zoneId = data.zoneId as String
+  if (!dabV2HasExplicitZones() || !dabV2ZoneExists(zoneId)) { return }
   try {
     evaluateDabV2ZoneById(zoneId)
   } catch (err) {
     logError err
   }
+}
+
+private boolean dabV2ZoneExists(String zoneId) {
+  return zoneId != null && state?.zones instanceof Map && state.zones[zoneId] instanceof Map
 }
 
 // Hubitat invokes a scheduled job by its handler-method NAME. Per-zone evaluates
@@ -1665,6 +1689,7 @@ def reassignDeviceToZone(String deviceId, String targetZoneId) {
   // Move the device into the target zone (uniqueness rule removes it from the
   // source zones' assigned sets).
   assignDeviceToZone(deviceId, targetZoneId)
+  invalidateDabV2Configuration()
 
   // Reconcile per-zone schedules: re-arm one job per surviving zone so the
   // device's former zone(s) re-evaluate WITHOUT it and no orphaned schedule keeps
@@ -1687,15 +1712,10 @@ def removeZone(String zoneId) {
   zones.remove(zoneId)
   state.zones = zones
 
-  // Re-arm per-zone schedules for the SURVIVING zones only; the removed zone gets
-  // no job (it is no longer in getZoneIds()), so its scheduled evaluate is gone
-  // and no other zone is affected.
-  scheduleDabV2ZoneEvaluations()
-
   // Best-effort clear of this zone's zone-suffixed settings (never fatal: the
   // sandbox may not expose removeSetting, and the canonical state is state.zones).
   try {
-    ['zoneName', 'zoneThermostat', 'zoneAssignedDevices', 'zoneAdditionalStandardVents'].each { String prefix ->
+    ['zoneName', 'zoneThermostat', 'zoneDevices', 'zoneAdditionalStandardVents'].each { String prefix ->
       String key = "${prefix}_${zoneId}"
       if (settings?.containsKey(key)) { app?.removeSetting(key) }
     }
@@ -1703,6 +1723,8 @@ def removeZone(String zoneId) {
     // removeSetting unavailable (e.g. off-device harness) — state teardown above
     // is authoritative.
   }
+  invalidateDabV2Configuration()
+  scheduleDabV2ZoneEvaluations()
   return state.zones
 }
 
@@ -1771,10 +1793,20 @@ private void applyZoneAssignmentSelection(String zoneId) {
   Map zone = ensureZone(zoneId)
   zone.zoneName = settings?."zoneName_${zoneId}" ?: zoneId
   zone.additionalStandardVents = settings?."zoneAdditionalStandardVents_${zoneId}" ?: 0
-  def selectedRaw = settings?."zoneDevices_${zoneId}"
-  if (selectedRaw == null) { return }
-  List selected = (selectedRaw instanceof List) ? selectedRaw : [selectedRaw]
-  selected.each { deviceId -> assignDeviceToZone(deviceId.toString(), zoneId) }
+  String selectionKey = "zoneDevices_${zoneId}"
+  def selectedRaw = settings?.get(selectionKey)
+  if (selectedRaw == null && !(zone.lastDeviceSelection instanceof List) && !settings?.containsKey(selectionKey)) { return }
+  List rawSelection = selectedRaw instanceof List ? selectedRaw : (selectedRaw == null ? [] : [selectedRaw])
+  List selected = rawSelection.collect { it.toString() }.unique()
+  if (zone.lastDeviceSelection == selected) { return }
+  zone.lastDeviceSelection = selected
+  zone.ventMembershipExplicit = true
+  zone.assignedVentIds = []
+  zone.assignedPuckIds = []
+  for (String deviceId : selected) { assignDeviceToZone(deviceId, zoneId) }
+  state.zones[zoneId] = zone
+  invalidateDabV2Configuration()
+  scheduleDabV2ZoneEvaluations()
 }
 
 private Map dabV2TopologyError(String entry, String reason) {
@@ -2105,8 +2137,8 @@ private boolean dabV2HasExplicitZones() {
 // try/catch so a transient evaluate failure can never strand the cadence tick
 // that called it.
 def runDabV2BalanceEvaluate() {
-  if (!settings.dabEnabled) { return }
-  def ventsByRoomId = atomicState?.ventsByRoomId
+  if (!settings?.dabEnabled || !isDabV2Selected()) { return }
+  Map ventsByRoomId = getDabV2FlatVentsByRoomId()
   if (!ventsByRoomId) { return }
   try {
     // R6.2: resolved WITH the fan mode so an idle+fan-on state reaches the
@@ -2144,6 +2176,13 @@ def runDabV2BalanceEvaluate() {
   }
 }
 
+private Map getDabV2FlatVentsByRoomId() {
+  if (state?.zones instanceof Map && state.zones['default']?.ventMembershipExplicit == true) {
+    return buildZoneVentsByRoomId(getZoneCommandableVentIds('default') as Set)
+  }
+  return atomicState?.ventsByRoomId as Map
+}
+
 // === Zone-iterating evaluate loop (Option A; R2.4/R2.5/R2.7/R2.8, R8.26; design §5.3) ===
 //
 // The multi-zone evaluate entry point. It iterates the configured zones
@@ -2155,10 +2194,10 @@ def runDabV2BalanceEvaluate() {
 // a fresh scheduled invocation via `runInMillis`, so a home with many zones
 // never blocks past the budget.
 def runDabV2ZonedEvaluate() {
-  if (!settings?.dabEnabled) { return }
+  if (!settings?.dabEnabled || !isDabV2Selected()) { return }
   List zoneIds = getZoneIds()
   if (!zoneIds) { return }
-  runDabV2ZonedEvaluateChunk([zoneQueue: new ArrayList(zoneIds)])
+  runDabV2ZonedEvaluateChunk([zoneQueue: new ArrayList(zoneIds), generation: dabV2ConfigGeneration()])
 }
 
 // Process up to `DABV2_ZONES_PER_CHUNK` zones from the pending queue, then
@@ -2167,12 +2206,13 @@ def runDabV2ZonedEvaluate() {
 // budget. A per-zone failure is isolated (logged) so it can never strand the
 // remaining zones or the continuation.
 def runDabV2ZonedEvaluateChunk(Map data = null) {
-  if (!settings?.dabEnabled) { return }
-  List queue = (data?.zoneQueue instanceof List) ? new ArrayList((List) data.zoneQueue) : getZoneIds()
+  if (!settings?.dabEnabled || !isDabV2Selected() ||
+      !isDabV2CurrentGeneration(data?.generation) || !(data.zoneQueue instanceof List)) { return }
+  List queue = new ArrayList((List) data.zoneQueue)
   int processed = 0
   while (!queue.isEmpty() && processed < DABV2_ZONES_PER_CHUNK) {
     String zoneId = queue.remove(0)?.toString()
-    if (zoneId != null) {
+    if (dabV2ZoneExists(zoneId)) {
       try {
         evaluateDabV2ZoneById(zoneId)
       } catch (err) {
@@ -2183,7 +2223,7 @@ def runDabV2ZonedEvaluateChunk(Map data = null) {
   }
   if (!queue.isEmpty()) {
     runInMillis(DABV2_ZONE_CHUNK_DELAY_MS, 'runDabV2ZonedEvaluateChunk',
-                [overwrite: true, data: [zoneQueue: queue]])
+                [overwrite: true, data: [zoneQueue: queue, generation: data.generation]])
   }
 }
 
@@ -2193,6 +2233,7 @@ def runDabV2ZonedEvaluateChunk(Map data = null) {
 // dispatches the zone's own targets. Wrapped so a transient evaluate failure
 // still leaves the zone's model slice stamped at schema v2.
 private void evaluateDabV2ZoneById(String zoneId) {
+  if (!settings?.dabEnabled || !isDabV2Selected() || !dabV2ZoneExists(zoneId)) { return }
   Map zones = (state?.zones instanceof Map) ? (Map) state.zones : [:]
   Map zone = (zones[zoneId] instanceof Map) ? (Map) zones[zoneId] : [:]
 

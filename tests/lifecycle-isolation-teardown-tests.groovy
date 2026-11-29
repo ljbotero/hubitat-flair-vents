@@ -219,7 +219,7 @@ class LifecycleIsolationTeardownSpec extends Specification {
       'default': [assignedVentIds: ['v-d-1'], assignedPuckIds: [], safetyFloorPct: 40.0d],
       'office' : [assignedVentIds: ['v-o-1'], assignedPuckIds: [], safetyFloorPct: 40.0d]
     ]
-    def script = buildScript([:], [zones: zones], [:])
+    def script = buildScript([controlStrategy: 'balance'], [zones: zones], [:])
     script.metaClass.initializeInstanceCaches = { -> }
     script.metaClass.cleanupExistingDecimalPrecision = { -> }
     script.metaClass.loadDabV2Model = { -> }
@@ -240,5 +240,56 @@ class LifecycleIsolationTeardownSpec extends Specification {
 
     then: 'installed() set up each zone\'s per-zone schedule'
     expectedZoneIds.every { scheduledZoneIds.contains(it) }
+  }
+
+  def 'legacy initialization and stale callbacks never enter the balance evaluator'() {
+    given:
+    def script = buildScript([controlStrategy: 'dab'],
+      [zones: [default: [assignedVentIds: ['v-d-1']], office: [assignedVentIds: ['v-o-1']]]], [:])
+    script.metaClass.initializeInstanceCaches = { -> }
+    script.metaClass.cleanupExistingDecimalPrecision = { -> }
+    script.metaClass.loadDabV2Model = { -> }
+    int evaluations = 0
+    script.metaClass.evaluateDabV2ZoneById = { String id -> evaluations++ }
+
+    when:
+    script.initialize()
+    script.runScheduledDabV2ZoneEvaluate([zoneId: 'office', generation: atomicStateMap.dabV2ConfigGeneration])
+
+    then:
+    !scheduleHandlers.contains('runScheduledDabV2ZoneEvaluate')
+    evaluations == 0
+  }
+
+  def 'a removed and re-created zone rejects the old lifecycle callback'() {
+    given:
+    def script = buildScript([newZoneName: 'Office'],
+      [zones: [default: [assignedVentIds: []], office: [assignedVentIds: []]]], [:])
+    List evaluations = []
+    script.metaClass.evaluateDabV2ZoneById = { String id -> evaluations << id }
+
+    when:
+    script.removeZone('office')
+    script.addZoneFromUi()
+    script.runScheduledDabV2ZoneEvaluate([zoneId: 'office', generation: 0L])
+    script.runScheduledDabV2ZoneEvaluate([zoneId: 'office', generation: atomicStateMap.dabV2ConfigGeneration])
+
+    then:
+    evaluations == ['office']
+  }
+
+  def 'single default zone takes the flat lifecycle route only'() {
+    given:
+    def script = buildScript([:], [zones: [default: [assignedVentIds: []]]], [:])
+    List evaluations = []
+    script.metaClass.evaluateDabV2ZoneById = { String id -> evaluations << id }
+    script.metaClass.runDabV2BalanceEvaluate = { -> evaluations << 'flat' }
+
+    when:
+    script.runScheduledDabV2ZoneEvaluate([zoneId: 'default', generation: 0L])
+    script.runScheduledDabV2ZoneEvaluate([scope: 'flat', generation: 0L])
+
+    then:
+    evaluations == ['flat']
   }
 }
