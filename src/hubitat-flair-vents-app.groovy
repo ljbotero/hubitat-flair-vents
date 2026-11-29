@@ -830,11 +830,20 @@ private atomicStateUpdate(String stateKey, String key, value) {
   log "atomicStateUpdate(${stateKey}, ${key}, ${value})", 1
 }
 
-def getThermostatSetpoint(String hvacMode) {
+// The thermostat that controls a zone: the one selected for that zone, or the
+// master thermostat when the zone has none. Read from the live setting so that
+// selecting or clearing a zone thermostat applies on the next evaluation.
+private getZoneThermostat(String zoneId) {
+  return settings?."zoneThermostat_${zoneId}" ?: settings?.thermostat1
+}
+
+// Setpoint of `thermostat`, or of the master thermostat when none is supplied.
+def getThermostatSetpoint(String hvacMode, thermostat = null) {
+  def source = thermostat ?: settings?.thermostat1
   BigDecimal setpoint = hvacMode == COOLING ?
-      ((settings?.thermostat1?.currentValue('coolingSetpoint') ?: 0) - SETPOINT_OFFSET) :
-      ((settings?.thermostat1?.currentValue('heatingSetpoint') ?: 0) + SETPOINT_OFFSET)
-  setpoint = setpoint ?: settings?.thermostat1?.currentValue('thermostatSetpoint')
+      ((source?.currentValue('coolingSetpoint') ?: 0) - SETPOINT_OFFSET) :
+      ((source?.currentValue('heatingSetpoint') ?: 0) + SETPOINT_OFFSET)
+  setpoint = setpoint ?: source?.currentValue('thermostatSetpoint')
   if (!setpoint) {
     logError 'Thermostat has no setpoint property, please choose a valid thermostat'
     return setpoint
@@ -2087,12 +2096,13 @@ def runDabV2BalanceEvaluate() {
   try {
     // R6.2: resolved WITH the fan mode so an idle+fan-on state reaches the
     // circulation path as the canonical 'fan only' action.
-    def action = thermostatEvaluateAction(settings?.thermostat1)
+    def thermostat = getZoneThermostat('default')
+    def action = thermostatEvaluateAction(thermostat)
     String mode = resolveDabV2HvacAction(action)
     // Setpoint is always read in the active conditioning direction; idle/fan
     // zones still need it for the bounded pre-adjust trigger (R10.8).
     String setpointMode = (mode == HEATING) ? HEATING : COOLING
-    BigDecimal setpointC = getThermostatSetpoint(setpointMode)
+    BigDecimal setpointC = getThermostatSetpoint(setpointMode, thermostat)
     if (setpointC == null) { return }
 
     List roomData = gatherDabV2ZoneRoomData(ventsByRoomId, mode)
@@ -2181,7 +2191,7 @@ private void evaluateDabV2ZoneById(String zoneId) {
 
   try {
     if (!zoneVentsByRoomId.isEmpty()) {
-      def thermostat = (zone?.thermostat != null) ? zone.thermostat : settings?.thermostat1
+      def thermostat = getZoneThermostat(zoneId)
       // R6.2: resolved WITH the fan mode so an idle+fan-on state reaches the
       // circulation path as the canonical 'fan only' action.
       def action = thermostatEvaluateAction(thermostat)
@@ -2189,7 +2199,7 @@ private void evaluateDabV2ZoneById(String zoneId) {
       // Setpoint is read in the active conditioning direction (idle/fan zones
       // still need it for the bounded pre-adjust trigger).
       String setpointMode = (mode == HEATING) ? HEATING : COOLING
-      BigDecimal setpointC = getThermostatSetpoint(setpointMode)
+      BigDecimal setpointC = getThermostatSetpoint(setpointMode, thermostat)
       if (setpointC != null) {
         List roomData = gatherDabV2ZoneRoomData(zoneVentsByRoomId, mode)
         if (roomData) {
