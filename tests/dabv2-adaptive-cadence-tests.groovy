@@ -44,9 +44,10 @@ class Dabv2AdaptiveCadenceTest extends Specification {
   private List runInMillisCalls
 
   // A thermostat fake whose reported operating state is controllable.
-  private Object fakeThermostat(String operatingState) {
+  private Object fakeThermostat(String operatingState, String deviceId = 'master-thermostat') {
     Map self = [:]
     self.opState = operatingState
+    self.getId = { -> deviceId }
     self.currentValue = { Object... a -> a[0] == 'thermostatOperatingState' ? self.opState : null }
     self.toString = { -> "FakeThermostat(${self.opState})".toString() }
     return self
@@ -63,7 +64,7 @@ class Dabv2AdaptiveCadenceTest extends Specification {
       _ * getAtomicState() >> atomicStateMap
       _ * getLog() >> log
       _ * runIn(_, _, _) >> { d, h, o -> runInCalls << [delay: d, handler: h, opts: o] }
-      _ * runInMillis(_, _) >> { d, h -> runInMillisCalls << [delay: d, handler: h] }
+      _ * runInMillis(_, _, _) >> { d, h, o -> runInMillisCalls << [delay: d, handler: h, data: o?.data] }
     }
     def sandbox = new HubitatAppSandbox(APP_FILE)
     def script = sandbox.run('api': executorApi,
@@ -211,7 +212,8 @@ class Dabv2AdaptiveCadenceTest extends Specification {
 
   def "a heating/cooling -> idle transition switches the single job from the active to the idle cadence"() {
     setup:
-    def script = buildScript()
+    def thermostat = fakeThermostat('cooling')
+    def script = buildScript([thermostat1: thermostat])
     // Keep the transition handler thin: stub the heavy collaborators so the test
     // observes only the cadence (re)scheduling.
     script.metaClass.recordStartingTemperatures = { -> }
@@ -229,7 +231,7 @@ class Dabv2AdaptiveCadenceTest extends Specification {
     }
 
     when: 'the thermostat starts cooling'
-    script.thermostat1ChangeStateHandler([value: 'cooling'])
+    script.dabV2ThermostatOperatingStateHandler([deviceId: 'master-thermostat', value: 'cooling'])
 
     then: 'the single job is armed at the active interval (180s)'
     def afterActive = runInCalls.findAll { it.handler == 'dabV2EvaluateTick' }
@@ -237,7 +239,8 @@ class Dabv2AdaptiveCadenceTest extends Specification {
     afterActive[0].delay == 180
 
     when: 'the thermostat then goes idle'
-    script.thermostat1ChangeStateHandler([value: 'idle'])
+    thermostat.opState = 'idle'
+    script.dabV2ThermostatOperatingStateHandler([deviceId: 'master-thermostat', value: 'idle'])
 
     then: 'the SAME single job is re-armed at the idle interval (600s)'
     def all = runInCalls.findAll { it.handler == 'dabV2EvaluateTick' }
@@ -247,15 +250,17 @@ class Dabv2AdaptiveCadenceTest extends Specification {
 
   def 'balance evaluates promptly without arming legacy commands or disturbing historical cycle state'() {
     given:
-    def script = buildScript([controlStrategy: 'balance'], [:],
+    def script = buildScript([controlStrategy: 'balance', thermostat1: fakeThermostat('heating')], [:],
       [cycleSeq: 42L, ventsByRoomId: ['room-1': ['vent-1']]])
     int evaluations = 0
     script.metaClass.updateDevicePollingInterval = { Object... args -> }
     script.metaClass.selectAndRunDabV2Evaluate = { -> evaluations++ }
 
     when:
-    script.thermostat1ChangeStateHandler([value: 'heating'])
-    script.runPromptDabV2Evaluate()
+    script.dabV2ThermostatOperatingStateHandler([deviceId: 'master-thermostat', value: 'heating'])
+    script.dabV2ThermostatSetpointHandler([deviceId: 'master-thermostat', value: '21'])
+    script.runPromptDabV2Evaluate(runInMillisCalls.first().data)
+    script.runPromptDabV2Evaluate(runInMillisCalls.first().data)
     script.initializeRoomStates('heating')
     script.evaluateRebalancingVents()
     script.reBalanceVents()
@@ -267,5 +272,77 @@ class Dabv2AdaptiveCadenceTest extends Specification {
     atomicStateMap.cycleSeq == 42L
     !atomicStateMap.containsKey('thermostat1State')
     !atomicStateMap.containsKey('maxHvacRunningTime')
+  }
+
+  def 'a zone thermostat can start and finish a cycle while the master stays idle'() {
+    given:
+    def master = fakeThermostat('idle')
+    def upstairs = fakeThermostat('heating', 'upstairs-stat')
+    def script = buildScript([thermostat1: master, zoneThermostat_upstairs: upstairs],
+      [zones: [default: [:], upstairs: [:]]])
+    List polling = []
+    script.metaClass.updateDevicePollingInterval = { Integer minutes -> polling << minutes }
+
+    when:
+    script.dabV2ThermostatOperatingStateHandler([deviceId: 'upstairs-stat'])
+    script.dabV2ThermostatOperatingStateHandler([deviceId: 'removed-stat'])
+    upstairs.opState = 'idle'
+    script.dabV2ThermostatOperatingStateHandler([deviceId: 'upstairs-stat'])
+
+    then:
+    runInCalls*.delay == [180, 600]
+    polling == [3, 10]
+    runInMillisCalls*.handler == ['runPromptDabV2Evaluate']
+  }
+
+  def 'fan changes independently debounce each controlling thermostat'() {
+    given:
+    def master = fakeThermostat('idle')
+    def upstairs = fakeThermostat('idle', 'upstairs-stat')
+    def script = buildScript([thermostat1: master, zoneThermostat_upstairs: upstairs, circulationEnabled: true],
+      [zones: [default: [:], upstairs: [:]]])
+
+    when:
+    script.dabV2ThermostatFanModeHandler([deviceId: 'master-thermostat'])
+    script.dabV2ThermostatFanModeHandler([deviceId: 'upstairs-stat'])
+    script.dabV2ThermostatFanModeHandler([deviceId: 'unassigned-stat'])
+
+    then:
+    atomicStateMap.dabV2CirculationChanges.keySet() == ['master-thermostat', 'upstairs-stat'] as Set
+    runInMillisCalls*.handler == ['runPromptDabV2Evaluate']
+  }
+
+  def 'an evaluation owns the whole chunk sequence and only one pending run survives an event burst'() {
+    given:
+    Map zones = (1..6).collectEntries { [("z${it}".toString()): [:]] }
+    def script = buildScript([thermostat1: fakeThermostat('idle')], [zones: zones])
+    List evaluatedZones = []
+    script.metaClass.evaluateDabV2ZoneById = { String id -> evaluatedZones << id }
+    int prompts = 0
+    script.metaClass.selectAndRunDabV2Evaluate = { -> prompts++ }
+
+    when:
+    script.runDabV2ZonedEvaluate()
+    Map continuation = runInMillisCalls.last().data
+    script.dabV2ThermostatSetpointHandler([deviceId: 'master-thermostat'])
+    script.dabV2ThermostatSetpointHandler([deviceId: 'master-thermostat'])
+    script.runDabV2ZonedEvaluate()
+
+    then:
+    evaluatedZones == ['z1', 'z2', 'z3', 'z4']
+    runInMillisCalls*.handler == ['runDabV2ZonedEvaluateChunk']
+
+    when:
+    script.runDabV2ZonedEvaluateChunk(continuation)
+    script.runDabV2ZonedEvaluateChunk(continuation)
+    Map prompt = runInMillisCalls.last().data
+    script.runPromptDabV2Evaluate(prompt)
+    script.runPromptDabV2Evaluate(prompt)
+
+    then:
+    evaluatedZones == ['z1', 'z2', 'z3', 'z4', 'z5', 'z6']
+    runInMillisCalls*.handler == ['runDabV2ZonedEvaluateChunk', 'runPromptDabV2Evaluate']
+    prompts == 1
+    atomicStateMap.dabV2Sequence == null
   }
 }

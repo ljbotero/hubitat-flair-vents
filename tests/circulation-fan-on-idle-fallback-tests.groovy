@@ -202,7 +202,7 @@ class CirculationFanOnIdleFallbackTest extends Specification {
     def sandbox = new HubitatAppSandbox(APP_FILE)
     def script = sandbox.run('api': executorApi,
       'validationFlags': VALIDATION_FLAGS,
-      'userSettingValues': userSettings)
+      'userSettingValues': [controlStrategy: 'dab'] + userSettings)
     script.atomicState = [:]
     script.metaClass.selectAndRunDabV2Evaluate = { -> h.evals++ }
     h.script = script

@@ -82,7 +82,7 @@ class Dabv2DispatchTest extends Specification {
     def sandbox = new HubitatAppSandbox(APP_FILE)
     def script = sandbox.run('api': executorApi,
       'validationFlags': VALIDATION_FLAGS,
-      'userSettingValues': ([debugLevel: 1, safetyFloorPct: 40] + userSettings))
+      'userSettingValues': ([debugLevel: 1, dabEnabled: true, controlStrategy: 'balance', safetyFloorPct: 40] + userSettings))
     script.state = stateMap
     script.atomicState = atomicStateMap
     return script

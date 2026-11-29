@@ -150,6 +150,36 @@ class Dabv2CycleLifecycleTest extends Specification {
     script.dabV2IsCurrentCycle(null) == true   // no id supplied -> not gated
   }
 
+  private static class InterleavedState extends LinkedHashMap {
+    Closure wakeOtherCaller
+
+    @Override
+    Object get(Object key) {
+      Object snapshot = super.get(key)
+      if (key == 'evalInFlight' && wakeOtherCaller != null) {
+        Closure callback = wakeOtherCaller
+        wakeOtherCaller = null
+        callback.call()
+      }
+      return snapshot
+    }
+  }
+
+  def 'a guard check can race another write, so the app serializes Hubitat callback entry'() {
+    given:
+    def atomic = new InterleavedState()
+    def script = buildScript([:], [:], atomic)
+    boolean otherAcquired = false
+    atomic.wakeOtherCaller = { otherAcquired = script.acquireDabV2EvalGuard(1_000L, 2L) }
+
+    when:
+    boolean firstAcquired = script.acquireDabV2EvalGuard(1_000L, 1L)
+
+    then:
+    firstAcquired && otherAcquired
+    new File('src/hubitat-flair-vents-app.groovy').getText('UTF-8').contains('singleThreaded: true')
+  }
+
   def "a dispatch for a superseded cycle issues no vent commands"() {
     setup:
     devices = ['g#v0': fakeVent('g#v0', 30)]
