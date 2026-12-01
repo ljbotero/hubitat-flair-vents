@@ -144,7 +144,7 @@ class ZoneAssignmentUniquenessSpec extends Specification {
       'A': [assignedVentIds: ['vent-1', 'vent-2'], assignedPuckIds: []],
       'B': [assignedVentIds: ['vent-3'], assignedPuckIds: []]
     ]
-    def script = buildScript([:], [zones: zones])
+    def script = buildScript([thermostat1AdditionalStandardVents: 8], [zones: zones])
 
     when: 'vent-1 is reassigned to zone B'
     script.assignDeviceToZone('vent-1', 'B')
@@ -179,4 +179,69 @@ class ZoneAssignmentUniquenessSpec extends Specification {
     (script.getZoneCommandableVentIds('A') as List).contains('vent-1')
     (script.getZoneCommandableVentIds('B') as List).contains('vent-2')
   }
+  def 'editing a stale selector leaves a transferred vent in its new zone'() {
+    given:
+    devices = [fakeVent('vent-1'), fakePuck('puck-1')]
+    def script = buildScript([zoneDevices_default: ['vent-1', 'puck-1']], [zones: [
+      'default': [assignedVentIds: [], assignedPuckIds: [], lastDeviceSelection: ['vent-1']],
+      upstairs: [assignedVentIds: ['vent-1'], assignedPuckIds: []]
+    ]])
+
+    when:
+    script.applyZoneAssignmentSelection('default')
+
+    then:
+    zonesContaining(stateMap.zones, 'vent-1') == ['upstairs']
+    zonesContaining(stateMap.zones, 'puck-1') == ['default']
+  }
+
+  def 'zoned airflow ignores ambiguous master vent counts and honors an explicit zero'() {
+    given:
+    def script = buildScript([thermostat1AdditionalStandardVents: 8, zoneAdditionalStandardVents_office: 0], [zones: [
+      'default': [additionalStandardVents: 8],
+      office: [additionalStandardVents: 3],
+      upstairs: [additionalStandardVents: 2]
+    ]])
+
+    expect:
+    script.getDabV2Config().conventionalVents == 8
+    script.getDabV2ZoneConfig('default').conventionalVents == 0
+    script.getDabV2ZoneConfig('office').conventionalVents == 0
+    script.getDabV2ZoneConfig('upstairs').conventionalVents == 2
+  }
+
+  def 'clearing an explicitly selected conventional count clears its saved snapshot while legacy migrated counts remain'() {
+    given:
+    Map zones = [
+      default: [additionalStandardVents: 7, conventionalCountExplicit: true],
+      legacy: [additionalStandardVents: 4]
+    ]
+    def script = buildScript([thermostat1AdditionalStandardVents: 8], [zones: zones])
+    script.metaClass.initialize = { ->
+      assert stateMap.zones.default.additionalStandardVents == 0
+    }
+
+    when:
+    script.updated()
+
+    then:
+    stateMap.zones.default.additionalStandardVents == 0
+    stateMap.zones.default.conventionalCountExplicit == true
+    script.getDabV2ZoneConfig('default').conventionalVents == 0
+    stateMap.zones.legacy.additionalStandardVents == 4
+  }
+
+  def 'clearing an explicit per-zone conventional field cannot reuse an old snapshot'() {
+    given:
+    Map zones = [office: [additionalStandardVents: 5, conventionalCountExplicit: true]]
+    def script = buildScript([:], [zones: zones])
+
+    when:
+    script.applyZoneAssignmentSelection('office')
+
+    then:
+    stateMap.zones.office.additionalStandardVents == 0
+    script.getDabV2ZoneConfig('office').conventionalVents == 0
+  }
+
 }

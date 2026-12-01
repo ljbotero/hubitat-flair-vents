@@ -150,6 +150,36 @@ class Dabv2CycleLifecycleTest extends Specification {
     script.dabV2IsCurrentCycle(null) == true   // no id supplied -> not gated
   }
 
+  private static class InterleavedState extends LinkedHashMap {
+    Closure wakeOtherCaller
+
+    @Override
+    Object get(Object key) {
+      Object snapshot = super.get(key)
+      if (key == 'evalInFlight' && wakeOtherCaller != null) {
+        Closure callback = wakeOtherCaller
+        wakeOtherCaller = null
+        callback.call()
+      }
+      return snapshot
+    }
+  }
+
+  def 'a guard check can race another write, so the app serializes Hubitat callback entry'() {
+    given:
+    def atomic = new InterleavedState()
+    def script = buildScript([:], [:], atomic)
+    boolean otherAcquired = false
+    atomic.wakeOtherCaller = { otherAcquired = script.acquireDabV2EvalGuard(1_000L, 2L) }
+
+    when:
+    boolean firstAcquired = script.acquireDabV2EvalGuard(1_000L, 1L)
+
+    then:
+    firstAcquired && otherAcquired
+    new File('src/hubitat-flair-vents-app.groovy').getText('UTF-8').contains('singleThreaded: true')
+  }
+
   def "a dispatch for a superseded cycle issues no vent commands"() {
     setup:
     devices = ['g#v0': fakeVent('g#v0', 30)]
@@ -287,13 +317,19 @@ class Dabv2CycleLifecycleTest extends Specification {
                                  floorRequiredRooms: (['room1'] as Set)], rooms)
     int afterTwoTargets = dispatched.size()
 
+    and: 'a return to 80% within the same cycle re-dispatches'
+    script.dispatchDabV2Targets([balancing: true, cycleId: 5L, targets: ['room1': 80.0d],
+                                 floorRequiredRooms: (['room1'] as Set)], rooms)
+    int afterReversal = dispatched.size()
+
     and: 'the same 80% target but under a NEW cycle id re-dispatches'
     script.atomicState.cycleSeq = 6L
     script.dispatchDabV2Targets([balancing: true, cycleId: 6L, targets: ['room1': 80.0d],
                                  floorRequiredRooms: (['room1'] as Set)], rooms)
 
-    then: 'each distinct (cycleId,target) produced one command'
+    then: 'each change of target and cycle produced one command'
     afterTwoTargets == 2
-    dispatched.size() == 3
+    afterReversal == 3
+    dispatched.size() == 4
   }
 }

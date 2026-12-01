@@ -2,6 +2,31 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.242] - 2026-11-29 (Beta / Early Release channel)
+
+> DAB v2 uses each zone's selected thermostat for its operating state and setpoint.
+> Thanks to [mluckolson](https://github.com/mluckolson) for [PR #9](https://github.com/ljbotero/hubitat-flair-vents/pull/9).
+
+### Fixed
+
+- Zone thermostat changes prompt balancing independently. Legacy schedules
+  stay separate, and outdated commands are dropped after a zone or target changes.
+- A missing setpoint no longer produces an artificial temperature. DAB v2
+  uses the last active direction during idle and preserves opening protection
+  when it has no valid setpoint.
+- Zoned balancing uses each zone's conventional vent count and ignores
+  ambiguous legacy counts. Editing a zone preserves existing device transfers.
+- Automated closing accounts for pending moves and waits for Flair vent
+  readings before crediting new openings. Manual vent controls remain
+  unrestricted and can reduce airflow below the automated floor. The
+  calculation estimates open capacity from vent positions and does not measure
+  physical duct airflow or pressure.
+
+### Maintenance
+
+- Pull request checks validate the beta candidate. The release workflow
+  prepares and verifies the matching HPM bundle and GitHub prerelease.
+
 ## [0.241] - 2026-08-27 (Beta / Early Release channel)
 
 > Hardens the PATCH response path against empty-body Flair cloud responses

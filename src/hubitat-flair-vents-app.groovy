@@ -4,7 +4,7 @@ import groovy.json.JsonOutput
 
 /**
  *  Hubitat Flair Vents Integration
- *  Version 0.241
+ *  Version 0.242
  *
  *  Copyright 2024 Jaime Botero. All Rights Reserved
  *
@@ -33,8 +33,8 @@ import groovy.json.JsonOutput
 // a null/missing field can never render "vnullbeta" (R7.8) — it falls back to
 // VERSION_FALLBACK_LABEL instead.
 @Field static final String STABLE_VERSION = '0.235'
-@Field static final String BETA_VERSION = '0.241'
-// The channel this build ships on: the v0.241 bundle is the beta/early-release
+@Field static final String BETA_VERSION = '0.242'
+// The channel this build ships on: the v0.242 bundle is the beta/early-release
 // artifact, so it derives its displayed version from BETA_VERSION.
 @Field static final String RELEASE_CHANNEL = 'beta'
 // Documented default version label used only when a manifest field is
@@ -46,7 +46,7 @@ import groovy.json.JsonOutput
 // build ships on the beta channel). The channel-aware, fallback-safe derivation
 // that guarantees no null-derived "vnullbeta" string is appDisplayVersion()
 // (R7.8); this literal stays equal to that derived value.
-@Field static final String APP_VERSION = '0.241'
+@Field static final String APP_VERSION = '0.242'
 
 // Base URL for Flair API endpoints.
 @Field static final String BASE_URL = 'https://api.flair.co'
@@ -142,6 +142,10 @@ String appDisplayVersion() {
 
 // HTTP timeout for API requests (in seconds).
 @Field static final Integer HTTP_TIMEOUT_SECS = 5
+// Sensor samples authorize safety-floor closes only briefly. This exceeds the
+// 60-second post-write settling window while keeping one old evaluation from
+// carrying airflow credit into a later active/idle evaluation.
+@Field static final Long DABV2_VENT_SAMPLE_MAX_AGE_MS = 120_000L
 
 // Default opening percentage for standard (non-Flair) vents (in %).
 @Field static final Integer STANDARD_VENT_DEFAULT_OPEN = 50
@@ -349,7 +353,10 @@ definition(
     iconUrl: '',
     iconX2Url: '',
     iconX3Url: '',
-    singleInstance: false
+    singleInstance: false,
+    // Hubitat serializes top-level callbacks per instance. atomicState has no
+    // compare-and-set for a read/check/write ownership guard.
+    singleThreaded: true
 )
 
 preferences {
@@ -492,6 +499,9 @@ private renderDabBalancingOptions() {
         options: dabV2ControlStrategyOptions(),
         defaultValue: dabV2NewInstallDefaultStrategy(), submitOnChange: true
   input name: 'safetyFloorPct', type: 'number', title: 'Airflow safety floor (%)', defaultValue: 40
+  paragraph '<small>DAB v2 estimates available opening from Flair vent readings and conventional vent settings. ' +
+            'Pending closes reduce that estimate until confirmed. Manual vent commands can go below the automated floor. ' +
+            'The calculation does not measure physical duct airflow or pressure.</small>'
   input name: 'minVentOpenGlobalPct', type: 'number', title: 'Minimum vent opening (0–100 %)', defaultValue: MIN_VENT_OPEN_DEFAULT
   paragraph '<small>Every balanced vent is commanded to at least this percentage. The airflow safety ' +
             'floor and the inactive-room close both take precedence over this minimum.</small>'
@@ -659,7 +669,21 @@ def updated() {
   // Existing install: record the default-strategy decision once, preserving the
   // user's explicit choice (or legacy on a pre-DAB-v2 upgrade) (R20.2).
   applyDabV2StrategyDefault()
+  clearExplicitlyBlankZoneConventionalCounts()
   initialize()
+}
+
+// A dynamic per-zone number setting disappears from `settings` when the user
+// clears it. Clear only snapshots previously marked as explicit; migrated
+// legacy default-zone counts have no marker and remain intact.
+private void clearExplicitlyBlankZoneConventionalCounts() {
+  if (!(state?.zones instanceof Map)) { return }
+  for (String zoneId : ((Map) state.zones).keySet()) {
+    Map zone = state.zones[zoneId] instanceof Map ? (Map) state.zones[zoneId] : [:]
+    if (zone.conventionalCountExplicit != true) { continue }
+    String settingName = "zoneAdditionalStandardVents_${zoneId}".toString()
+    if (settings?.get(settingName) == null) { zone.additionalStandardVents = 0 }
+  }
 }
 
 def installed() {
@@ -713,6 +737,7 @@ def initialize() {
   // pre-v2 payload on load with no data loss and back-filling new metric/counter
   // fields with documented defaults (R12.1, R12.3, R13.5).
   loadDabV2Model()
+  invalidateDabV2Configuration()
   
   // Check if we need to auto-authenticate on startup
   if (settings?.clientId && settings?.clientSecret) {
@@ -726,7 +751,19 @@ def initialize() {
     }
   }
   
-  if (settings.thermostat1) {
+  if (!settings?.dabEnabled || !isLegacyDabSelected()) {
+    stopLegacyDabJobs()
+  }
+  if (isDabV2Selected()) {
+    if (settings?.dabEnabled) {
+      subscribeDabV2Thermostats()
+      updateDabV2ThermostatTiming(true)
+      requestDabV2Evaluation(INITIALIZATION_DELAY_MS)
+    } else {
+      unschedule('dabV2EvaluateTick')
+      updateDevicePollingInterval(POLLING_INTERVAL_IDLE)
+    }
+  } else if (settings.thermostat1) {
     subscribe(settings.thermostat1, 'thermostatOperatingState', thermostat1ChangeStateHandler)
     subscribe(settings.thermostat1, 'temperature', thermostat1ChangeTemp)
     // R6.2: a fan-mode flip (auto <-> on) while idle starts/stops circulation,
@@ -735,11 +772,13 @@ def initialize() {
     // idle cadence tick; the handler gates on dabEnabled + circulationEnabled
     // and debounces short bursts (R6.7/R6.8).
     subscribe(settings.thermostat1, 'thermostatFanMode', thermostat1FanModeHandler)
-    def temp = settings.thermostat1?.currentValue('temperature') ?: 0
-    def coolingSetpoint = settings.thermostat1?.currentValue('coolingSetpoint') ?: 0
-    def heatingSetpoint = settings.thermostat1?.currentValue('heatingSetpoint') ?: 0
-    String hvacMode = calculateHvacMode(temp, coolingSetpoint, heatingSetpoint)
-    runInMillis(INITIALIZATION_DELAY_MS, 'initializeRoomStates', [data: hvacMode])
+    if (settings?.dabEnabled && isLegacyDabSelected()) {
+      def temp = settings.thermostat1.currentValue('temperature') ?: 0
+      def coolingSetpoint = settings.thermostat1.currentValue('coolingSetpoint') ?: 0
+      def heatingSetpoint = settings.thermostat1.currentValue('heatingSetpoint') ?: 0
+      String hvacMode = calculateHvacMode(temp, coolingSetpoint, heatingSetpoint)
+      runInMillis(INITIALIZATION_DELAY_MS, 'initializeRoomStates', [data: hvacMode])
+    }
     
     // Set initial polling based on current thermostat state
     def currentThermostatState = settings.thermostat1?.currentValue('thermostatOperatingState')
@@ -779,11 +818,11 @@ def initialize() {
 // Helper Functions
 // ------------------------------
 
-private openAllVents(Map ventIdsByRoomId, int percentOpen) {
+private openAllVents(Map ventIdsByRoomId, int percentOpen, Map automation) {
   ventIdsByRoomId.each { roomId, ventIds ->
     ventIds.each { ventId ->
       def vent = getChildDevice(ventId)
-      if (vent) { patchVent(vent, percentOpen) }
+      if (vent) { patchVent(vent, percentOpen, [automation: automation, floorRequired: true]) }
     }
   }
 }
@@ -830,19 +869,36 @@ private atomicStateUpdate(String stateKey, String key, value) {
   log "atomicStateUpdate(${stateKey}, ${key}, ${value})", 1
 }
 
-def getThermostatSetpoint(String hvacMode) {
-  BigDecimal setpoint = hvacMode == COOLING ?
-      ((settings?.thermostat1?.currentValue('coolingSetpoint') ?: 0) - SETPOINT_OFFSET) :
-      ((settings?.thermostat1?.currentValue('heatingSetpoint') ?: 0) + SETPOINT_OFFSET)
-  setpoint = setpoint ?: settings?.thermostat1?.currentValue('thermostatSetpoint')
-  if (!setpoint) {
+// The thermostat that controls a zone: the one selected for that zone, or the
+// master thermostat when the zone has none. Read from the live setting so that
+// selecting or clearing a zone thermostat applies on the next evaluation.
+private getZoneThermostat(String zoneId) {
+  return settings?."zoneThermostat_${zoneId}" ?: settings?.thermostat1
+}
+
+// Setpoint of `thermostat`, or of the master thermostat when none is supplied.
+def getThermostatSetpoint(String hvacMode, thermostat = null) {
+  if (hvacMode != HEATING && hvacMode != COOLING) { return null }
+  def source = thermostat != null ? thermostat : settings?.thermostat1
+  def raw = source?.currentValue(hvacMode == HEATING ? 'heatingSetpoint' : 'coolingSetpoint')
+  if (!isDabV2UsableNumber(raw)) { raw = source?.currentValue('thermostatSetpoint') }
+  if (!isDabV2UsableNumber(raw)) {
     logError 'Thermostat has no setpoint property, please choose a valid thermostat'
-    return setpoint
+    return null
   }
+  BigDecimal setpoint = new BigDecimal(raw.toString().trim())
+  setpoint += hvacMode == HEATING ? SETPOINT_OFFSET : -SETPOINT_OFFSET
   if (settings.thermostat1TempUnit == '2') {
     setpoint = convertFahrenheitToCentigrade(setpoint)
   }
   return setpoint
+}
+
+private String dabV2SetpointDirection(String mode, String action, Map prevCycle) {
+  if (isDabV2BalancingAction(mode)) { return mode }
+  if (!(action?.trim()?.toLowerCase() in ['idle', 'fan only'])) { return null }
+  String lastMode = prevCycle?.lastActiveMode ?: prevCycle?.mode
+  return isDabV2BalancingAction(lastMode) ? lastMode : null
 }
 
 def roundBigDecimal(BigDecimal number, int scale = 3) {
@@ -977,7 +1033,15 @@ Map dabV2ControlStrategyOptions() {
 // True iff the registered strategy is the DAB v2 `balance` strategy. Used by the
 // evaluate loop to pick the target-computation path (R5.6).
 boolean isDabV2BalanceStrategy() {
+  return isDabV2Selected()
+}
+
+private boolean isDabV2Selected() {
   return getDabV2ControlStrategy() == STRATEGY_BALANCE
+}
+
+private boolean isLegacyDabSelected() {
+  return getDabV2ControlStrategy() == STRATEGY_LEGACY
 }
 
 // Pure parity-gated default selector (R17.5 / R20.1). The new-install default is
@@ -1191,6 +1255,11 @@ Map getDabV2ZoneConfig(String zoneId) {
   Map zones = (state?.zones instanceof Map) ? (Map) state.zones : [:]
   Map zone = (zones[zoneId] instanceof Map) ? (Map) zones[zoneId] : [:]
   config.safetyFloorPct = clampDecimal(zone?.safetyFloorPct, SAFETY_FLOOR_MIN, SAFETY_FLOOR_MAX, SAFETY_FLOOR_DEFAULT)
+  def live = settings?.get("zoneAdditionalStandardVents_${zoneId}".toString())
+  def stored = zone.additionalStandardVents
+  boolean hasZoneCount = zoneId != 'default' || zone.conventionalCountExplicit == true
+  config.conventionalVents = clampInt(live != null ? live : (hasZoneCount ? stored : null),
+    DABV2_MIN_CONVENTIONAL_VENTS, DABV2_MAX_CONVENTIONAL_VENTS, 0)
   // R7.4: a per-zone global minimum opening (zone.minOpeningPct) overrides the
   // instance-global setting; per-vent overrides (zone.minVentOpen) win over both.
   if (zone?.minOpeningPct != null) {
@@ -1477,7 +1546,7 @@ def assignDeviceToZone(String deviceId, String zoneId) {
   zones.each { otherZoneId, otherZone ->
     if (otherZoneId != zoneId && otherZone instanceof Map) {
       if (otherZone.assignedVentIds instanceof List) {
-        ((List) otherZone.assignedVentIds).remove(deviceId)
+        if (((List) otherZone.assignedVentIds).remove(deviceId)) { otherZone.ventMembershipExplicit = true }
       }
       if (otherZone.assignedPuckIds instanceof List) {
         ((List) otherZone.assignedPuckIds).remove(deviceId)
@@ -1489,6 +1558,7 @@ def assignDeviceToZone(String deviceId, String zoneId) {
   Map zone = ensureZone(zoneId)
   List target = vent ? (List) zone.assignedVentIds : (List) zone.assignedPuckIds
   if (!target.contains(deviceId)) { target << deviceId }
+  if (vent) { zone.ventMembershipExplicit = true }
   return state.zones
 }
 
@@ -1547,6 +1617,7 @@ def addZoneFromUi() {
   zone.zoneName = rawName
   state.zones[zoneId] = zone
 
+  invalidateDabV2Configuration()
   scheduleDabV2ZoneEvaluations()
 
   try {
@@ -1555,6 +1626,7 @@ def addZoneFromUi() {
     // removeSetting unavailable (e.g. off-device harness) — leaving the field
     // populated is harmless; the next add slugs/dedupes the same name.
   }
+  reconcileDabV2Thermostats()
   return state.zones
 }
 
@@ -1580,17 +1652,30 @@ String generateZoneId(String name) {
   return candidate
 }
 
-// Arm one zone-scoped evaluate schedule per configured zone (R2.13/R2.14; design
-// §2.2/§5.4). Each zone's job is NAMED by its zone-suffixed id
-// `dabV2ZoneScheduleId(zoneId)` so it is individually addressable: the
-// zone-scoped teardown cancels exactly that zone via
-// `unschedule(dabV2ZoneScheduleId(zoneId))` and never cross-cancels another zone
-// or instance. overwrite:true keeps at most one pending job per zone. The
-// recurring adaptive cadence remains the single self-rescheduling global
-// `dabV2EvaluateTick` (WA-3: avoid a proliferation of recurring timers); these
-// per-zone jobs are (re)established on each lifecycle event and give the
-// zone-scoped teardown a concrete, per-zone handle to cancel.
+// Increment whenever settings are saved or zone topology is edited. A callback
+// carrying an older value cannot act on a removed or re-created zone.
+private Long dabV2ConfigGeneration() {
+  return (atomicState?.dabV2ConfigGeneration ?: 0L) as Long
+}
+
+private void invalidateDabV2Configuration() {
+  atomicState.dabV2ConfigGeneration = dabV2ConfigGeneration() + 1L
+  unschedule('runDabV2ZonedEvaluateChunk')
+  unschedule('runPromptDabV2Evaluate')
+  atomicState.remove('dabV2Prompt')
+  atomicState.remove('dabV2Sequence')
+  atomicState.remove('dabV2PendingEvaluation')
+}
+
+private boolean isDabV2CurrentGeneration(generation) {
+  return generation != null && generation == dabV2ConfigGeneration()
+}
+
+// Arm one lifecycle evaluation per explicit zone, or one flat evaluation.
+// All use a static Hubitat handler name and carry their scope as data.
 private void scheduleDabV2ZoneEvaluations() {
+  unschedule('runScheduledDabV2ZoneEvaluate')
+  if (!settings?.dabEnabled || !isDabV2Selected()) { return }
   Integer delaySec = (dabV2CadenceIntervalMin(false) * 60) as Integer
   // All zones share ONE static handler (runScheduledDabV2ZoneEvaluate) and carry
   // their zoneId in the scheduler `data` map, so NO dynamic per-zone handler
@@ -1599,24 +1684,31 @@ private void scheduleDabV2ZoneEvaluations() {
   // slowly (it routes every dynamic call in the class through the hook) — the
   // app could not be saved on-hub. Zone-scoped teardown reconciles by re-arming
   // the surviving zones rather than cancelling a per-zone-named job.
-  unschedule('runScheduledDabV2ZoneEvaluate')
-  getZoneIds().each { String zoneId ->
-    runIn(delaySec, 'runScheduledDabV2ZoneEvaluate', [overwrite: false, data: [zoneId: zoneId]])
+  Long generation = dabV2ConfigGeneration()
+  if (!dabV2HasExplicitZones()) {
+    runIn(delaySec, 'runScheduledDabV2ZoneEvaluate', [data: [scope: 'flat', generation: generation]])
+    return
+  }
+  for (String zoneId : getZoneIds()) {
+    runIn(delaySec, 'runScheduledDabV2ZoneEvaluate',
+      [overwrite: false, data: [zoneId: zoneId, generation: generation]])
   }
 }
 
-// Real body for a zone's scheduled evaluate. Hubitat invokes the static handler
-// `runScheduledDabV2ZoneEvaluate` and passes the scheduler `data` map, from which
-// we read the zoneId. Guarded on dabEnabled and isolated so one zone's transient
-// failure can never strand another (R2.7/R2.14).
+// Dispatch only through the current strategy, topology, and generation (R2.7/R2.14).
 void runScheduledDabV2ZoneEvaluate(Map data = null) {
-  String zoneId = (data instanceof Map) ? (data.zoneId as String) : null
-  if (!settings?.dabEnabled || zoneId == null) { return }
-  try {
-    evaluateDabV2ZoneById(zoneId)
-  } catch (err) {
-    logError err
+  if (!settings?.dabEnabled || !isDabV2Selected() || !isDabV2CurrentGeneration(data?.generation)) { return }
+  if (data.scope == 'flat') {
+    if (!dabV2HasExplicitZones()) { runDabV2BalanceEvaluate() }
+    return
   }
+  String zoneId = data.zoneId as String
+  if (!dabV2HasExplicitZones() || !dabV2ZoneExists(zoneId)) { return }
+  startDabV2ZonedEvaluation([zoneId])
+}
+
+private boolean dabV2ZoneExists(String zoneId) {
+  return zoneId != null && state?.zones instanceof Map && state.zones[zoneId] instanceof Map
 }
 
 // Hubitat invokes a scheduled job by its handler-method NAME. Per-zone evaluates
@@ -1641,12 +1733,14 @@ def reassignDeviceToZone(String deviceId, String targetZoneId) {
   // Move the device into the target zone (uniqueness rule removes it from the
   // source zones' assigned sets).
   assignDeviceToZone(deviceId, targetZoneId)
+  invalidateDabV2Configuration()
 
   // Reconcile per-zone schedules: re-arm one job per surviving zone so the
   // device's former zone(s) re-evaluate WITHOUT it and no orphaned schedule keeps
   // actuating it. (Single static handler + data map means we reconcile by
   // re-arming rather than cancelling a per-zone-named job.)
   scheduleDabV2ZoneEvaluations()
+  reconcileDabV2Thermostats()
   return state.zones
 }
 
@@ -1663,15 +1757,10 @@ def removeZone(String zoneId) {
   zones.remove(zoneId)
   state.zones = zones
 
-  // Re-arm per-zone schedules for the SURVIVING zones only; the removed zone gets
-  // no job (it is no longer in getZoneIds()), so its scheduled evaluate is gone
-  // and no other zone is affected.
-  scheduleDabV2ZoneEvaluations()
-
   // Best-effort clear of this zone's zone-suffixed settings (never fatal: the
   // sandbox may not expose removeSetting, and the canonical state is state.zones).
   try {
-    ['zoneName', 'zoneThermostat', 'zoneAssignedDevices', 'zoneAdditionalStandardVents'].each { String prefix ->
+    ['zoneName', 'zoneThermostat', 'zoneDevices', 'zoneAdditionalStandardVents'].each { String prefix ->
       String key = "${prefix}_${zoneId}"
       if (settings?.containsKey(key)) { app?.removeSetting(key) }
     }
@@ -1679,6 +1768,9 @@ def removeZone(String zoneId) {
     // removeSetting unavailable (e.g. off-device harness) — state teardown above
     // is authoritative.
   }
+  invalidateDabV2Configuration()
+  scheduleDabV2ZoneEvaluations()
+  reconcileDabV2Thermostats()
   return state.zones
 }
 
@@ -1720,7 +1812,9 @@ def renderZoneConfigSections() {
       input name: "zoneThermostat_${zoneId}", type: 'capability.thermostat',
             title: 'Controlling thermostat for this zone', multiple: false, required: false, submitOnChange: true
       input name: "zoneAdditionalStandardVents_${zoneId}", type: 'number',
-            title: 'Count of conventional Vents for this zone', defaultValue: 0, submitOnChange: true
+            title: 'Conventional vents served by this zone', required: false, submitOnChange: true
+      paragraph '<small>Enter 0 if this zone has no conventional vents. The top-level count applies ' +
+                'to single-zone and legacy balancing.</small>'
       input name: "zoneDevices_${zoneId}", type: 'enum',
             title: 'Vents and pucks assigned to this zone',
             options: selectableOptions, multiple: true, required: false, submitOnChange: true
@@ -1746,11 +1840,32 @@ def renderZoneConfigSections() {
 private void applyZoneAssignmentSelection(String zoneId) {
   Map zone = ensureZone(zoneId)
   zone.zoneName = settings?."zoneName_${zoneId}" ?: zoneId
-  zone.additionalStandardVents = settings?."zoneAdditionalStandardVents_${zoneId}" ?: 0
-  def selectedRaw = settings?."zoneDevices_${zoneId}"
-  if (selectedRaw == null) { return }
-  List selected = (selectedRaw instanceof List) ? selectedRaw : [selectedRaw]
-  selected.each { deviceId -> assignDeviceToZone(deviceId.toString(), zoneId) }
+  def conventionalCount = settings?.get("zoneAdditionalStandardVents_${zoneId}".toString())
+  if (isDabV2UsableNumber(conventionalCount)) {
+    zone.additionalStandardVents = clampInt(conventionalCount, DABV2_MIN_CONVENTIONAL_VENTS, DABV2_MAX_CONVENTIONAL_VENTS, 0)
+    zone.conventionalCountExplicit = true
+  } else if (zone.conventionalCountExplicit == true) {
+    zone.additionalStandardVents = 0
+  }
+  String selectionKey = "zoneDevices_${zoneId}"
+  def selectedRaw = settings?.get(selectionKey)
+  if (selectedRaw == null && !(zone.lastDeviceSelection instanceof List) && !settings?.containsKey(selectionKey)) { return }
+  List rawSelection = selectedRaw instanceof List ? selectedRaw : (selectedRaw == null ? [] : [selectedRaw])
+  List selected = rawSelection.collect { it.toString() }.unique()
+  if (zone.lastDeviceSelection == selected) { return }
+  List previous = zone.lastDeviceSelection instanceof List ? (List) zone.lastDeviceSelection :
+    ((zone.assignedVentIds ?: []) + (zone.assignedPuckIds ?: []))
+  zone.lastDeviceSelection = selected
+  zone.ventMembershipExplicit = true
+  // The selector can still display devices transferred to another zone. Replay
+  // only the user's changes, so an unrelated edit cannot reclaim such a device.
+  List removed = previous - selected
+  zone.assignedVentIds = (zone.assignedVentIds ?: []) - removed
+  zone.assignedPuckIds = (zone.assignedPuckIds ?: []) - removed
+  for (String deviceId : (selected - previous)) { assignDeviceToZone(deviceId, zoneId) }
+  state.zones[zoneId] = zone
+  invalidateDabV2Configuration()
+  scheduleDabV2ZoneEvaluations()
 }
 
 private Map dabV2TopologyError(String entry, String reason) {
@@ -1993,10 +2108,82 @@ Integer dabV2CadenceIntervalMin(boolean active) {
 // thermostat(s). Isolated so the cadence helpers above stay platform-light and
 // directly unit-testable.
 private List currentThermostatOperatingStates() {
+  if (!isDabV2Selected()) {
+    return settings?.thermostat1 == null ? [] : [settings.thermostat1.currentValue('thermostatOperatingState')]
+  }
   List states = []
-  def t = settings?.thermostat1
-  if (t != null) { states << t.currentValue('thermostatOperatingState') }
+  for (thermostat in dabV2ControllingThermostats().values()) {
+    states << thermostat.currentValue('thermostatOperatingState')
+  }
   return states
+}
+
+private Map dabV2ControllingThermostats() {
+  Map thermostats = [:]
+  def master = settings?.thermostat1
+  if (master != null) { thermostats[master.getId().toString()] = master }
+  for (String zoneId : getZoneIds()) {
+    def thermostat = getZoneThermostat(zoneId)
+    if (thermostat != null) { thermostats[thermostat.getId().toString()] = thermostat }
+  }
+  return thermostats
+}
+
+private void subscribeDabV2Thermostats() {
+  for (thermostat in dabV2ControllingThermostats().values()) {
+    subscribe(thermostat, 'thermostatOperatingState', dabV2ThermostatOperatingStateHandler)
+    subscribe(thermostat, 'thermostatFanMode', dabV2ThermostatFanModeHandler)
+    subscribe(thermostat, 'heatingSetpoint', dabV2ThermostatSetpointHandler)
+    subscribe(thermostat, 'coolingSetpoint', dabV2ThermostatSetpointHandler)
+    subscribe(thermostat, 'thermostatSetpoint', dabV2ThermostatSetpointHandler)
+  }
+}
+
+private void reconcileDabV2Thermostats() {
+  if (!settings?.dabEnabled || !isDabV2Selected()) { return }
+  // All current app subscriptions are thermostat subscriptions.
+  unsubscribe()
+  subscribeDabV2Thermostats()
+  updateDabV2ThermostatTiming(true)
+  requestDabV2Evaluation(POST_STATE_CHANGE_DELAY_MS)
+}
+
+private void updateDabV2ThermostatTiming(boolean rearm = false) {
+  boolean active = dabV2AnyThermostatActive(currentThermostatOperatingStates())
+  if (rearm || atomicState?.dabV2Cadence?.active != active) { scheduleDabV2EvaluateCadence(active) }
+  syncDabV2PollingInterval(active, rearm)
+}
+
+private void syncDabV2PollingInterval(boolean active, boolean refresh = false) {
+  Integer interval = active ? POLLING_INTERVAL_ACTIVE : POLLING_INTERVAL_IDLE
+  if (refresh || atomicState?.currentPollingInterval != interval) { updateDevicePollingInterval(interval) }
+}
+
+private boolean isDabV2ThermostatEvent(evt) {
+  return settings?.dabEnabled && isDabV2Selected() &&
+    evt?.deviceId != null && dabV2ControllingThermostats().containsKey(evt.deviceId.toString())
+}
+
+void dabV2ThermostatOperatingStateHandler(evt) {
+  if (!isDabV2ThermostatEvent(evt)) { return }
+  updateDabV2ThermostatTiming()
+  requestDabV2Evaluation(POST_STATE_CHANGE_DELAY_MS)
+}
+
+void dabV2ThermostatSetpointHandler(evt) {
+  if (isDabV2ThermostatEvent(evt)) { requestDabV2Evaluation(POST_STATE_CHANGE_DELAY_MS) }
+}
+
+void dabV2ThermostatFanModeHandler(evt) {
+  if (!isDabV2ThermostatEvent(evt) || !getDabV2CirculationEnabled()) { return }
+  Map lastByThermostat = new HashMap(atomicState?.dabV2CirculationChanges ?: [:])
+  String deviceId = evt.deviceId.toString()
+  Long nowMs = now()
+  Long debounceMs = (getDabV2CirculationDebounceSec() as long) * 1000L
+  if (!shouldApplyCirculationChange(nowMs: nowMs, lastCirculationMs: lastByThermostat[deviceId], debounceMs: debounceMs)) { return }
+  lastByThermostat[deviceId] = nowMs
+  atomicState.dabV2CirculationChanges = lastByThermostat
+  requestDabV2Evaluation(POST_STATE_CHANGE_DELAY_MS)
 }
 
 // (Re)arm the single self-managed evaluate job at the cadence implied by
@@ -2028,7 +2215,12 @@ void rescheduleDabV2EvaluateCadence() {
 // already pending) — then runs the evaluate work. The same-named runIn overwrite
 // keeps this to exactly one pending job.
 def dabV2EvaluateTick() {
+  if (!settings?.dabEnabled && isDabV2Selected()) { return }
   rescheduleDabV2EvaluateCadence()
+  if (isDabV2Selected()) {
+    boolean active = atomicState.dabV2Cadence.active
+    syncDabV2PollingInterval(active)
+  }
   selectAndRunDabV2Evaluate()
 }
 
@@ -2081,42 +2273,44 @@ private boolean dabV2HasExplicitZones() {
 // try/catch so a transient evaluate failure can never strand the cadence tick
 // that called it.
 def runDabV2BalanceEvaluate() {
-  if (!settings.dabEnabled) { return }
-  def ventsByRoomId = atomicState?.ventsByRoomId
+  if (!settings?.dabEnabled || !isDabV2Selected()) { return }
+  Map ventsByRoomId = getDabV2FlatVentsByRoomId()
   if (!ventsByRoomId) { return }
+  Map owner = beginDabV2Sequence()
+  if (owner == null) { return }
   try {
     // R6.2: resolved WITH the fan mode so an idle+fan-on state reaches the
     // circulation path as the canonical 'fan only' action.
-    def action = thermostatEvaluateAction(settings?.thermostat1)
+    def thermostat = getZoneThermostat('default')
+    def action = thermostatEvaluateAction(thermostat)
     String mode = resolveDabV2HvacAction(action)
-    // Setpoint is always read in the active conditioning direction; idle/fan
-    // zones still need it for the bounded pre-adjust trigger (R10.8).
-    String setpointMode = (mode == HEATING) ? HEATING : COOLING
-    BigDecimal setpointC = getThermostatSetpoint(setpointMode)
-    if (setpointC == null) { return }
-
-    List roomData = gatherDabV2ZoneRoomData(ventsByRoomId, mode)
     Map prevCycle = (atomicState?.dabV2Cycle in Map) ? (Map) atomicState.dabV2Cycle : null
+    String setpointMode = dabV2SetpointDirection(mode, action, prevCycle)
+    BigDecimal setpointC = getThermostatSetpoint(setpointMode, thermostat)
+    prevCycle = dabV2ValidateCycleAnchor(prevCycle, setpointC, owner.generation)
+    List roomData = setpointC == null ? gatherDabV2SafetyRoomData(ventsByRoomId) :
+      gatherDabV2ZoneRoomData(ventsByRoomId, setpointMode)
 
     Map ctxInputs = buildDabV2ContextInputs()
-    return withDabV2EvalGuard(atomicState?.cycleSeq) {
-      Map zoneResult = evaluateDabV2Zone(roomData, setpointC, action, null, ctxInputs, prevCycle)
-      if (atomicState != null) {
-        atomicState.cycleSeq = zoneResult.cycleId
-        atomicState.dabV2Cycle = [mode: zoneResult.mode, cycleId: zoneResult.cycleId,
-            lastActiveMode: zoneResult.lastActiveMode, anchorTargets: zoneResult.anchorTargets,
-            idleSinceMs: zoneResult.idleSinceMs, predictedSpreadC: zoneResult.predictedSpreadC]
-      }
-      dispatchDabV2Targets(zoneResult, roomData)
-      // R13/R14 (forum #392): publish the opt-in diagnostic surfaces for this
-      // evaluation. No-op unless 'Create diagnostic devices' is enabled; guarded
-      // internally so a diagnostics failure can never break balancing.
-      publishDabV2Diagnostics(zoneResult, roomData, loadDabV2Model(), setpointC)
-      return zoneResult
-    }
+    Map zoneResult = evaluateDabV2Zone(roomData, setpointC, action, null, ctxInputs, prevCycle)
+    if (!ownsDabV2Sequence(owner)) { return }
+    atomicState.dabV2Cycle = dabV2CycleSnapshot(zoneResult, setpointC, owner.generation)
+    zoneResult.dispatchContext = dabV2DispatchContext(owner, 'flat', null, zoneResult.cycleId, action, setpointC)
+    dispatchDabV2Targets(zoneResult, roomData)
+    publishDabV2Diagnostics(zoneResult, roomData, loadDabV2Model(), setpointC)
+    return zoneResult
   } catch (err) {
     logError err
+  } finally {
+    finishDabV2Sequence(owner)
   }
+}
+
+private Map getDabV2FlatVentsByRoomId() {
+  if (state?.zones instanceof Map && state.zones['default']?.ventMembershipExplicit == true) {
+    return buildZoneVentsByRoomId(getZoneCommandableVentIds('default') as Set)
+  }
+  return atomicState?.ventsByRoomId as Map
 }
 
 // === Zone-iterating evaluate loop (Option A; R2.4/R2.5/R2.7/R2.8, R8.26; design §5.3) ===
@@ -2130,10 +2324,18 @@ def runDabV2BalanceEvaluate() {
 // a fresh scheduled invocation via `runInMillis`, so a home with many zones
 // never blocks past the budget.
 def runDabV2ZonedEvaluate() {
-  if (!settings?.dabEnabled) { return }
-  List zoneIds = getZoneIds()
+  if (!settings?.dabEnabled || !isDabV2Selected()) { return }
+  startDabV2ZonedEvaluation(getZoneIds())
+}
+
+private void startDabV2ZonedEvaluation(List zoneIds) {
   if (!zoneIds) { return }
-  runDabV2ZonedEvaluateChunk([zoneQueue: new ArrayList(zoneIds)])
+  Map owner = beginDabV2Sequence(zoneIds)
+  if (owner != null) { runDabV2ZonedEvaluateChunk(dabV2ChunkTicket(owner)) }
+}
+
+private Map dabV2ChunkTicket(Map owner) {
+  return [owner: owner.owner, generation: owner.generation, nextChunk: owner.nextChunk]
 }
 
 // Process up to `DABV2_ZONES_PER_CHUNK` zones from the pending queue, then
@@ -2142,24 +2344,140 @@ def runDabV2ZonedEvaluate() {
 // budget. A per-zone failure is isolated (logged) so it can never strand the
 // remaining zones or the continuation.
 def runDabV2ZonedEvaluateChunk(Map data = null) {
-  if (!settings?.dabEnabled) { return }
-  List queue = (data?.zoneQueue instanceof List) ? new ArrayList((List) data.zoneQueue) : getZoneIds()
-  int processed = 0
-  while (!queue.isEmpty() && processed < DABV2_ZONES_PER_CHUNK) {
-    String zoneId = queue.remove(0)?.toString()
-    if (zoneId != null) {
-      try {
-        evaluateDabV2ZoneById(zoneId)
-      } catch (err) {
-        logError err
+  if (!ownsDabV2Sequence(data) || activeDabV2Sequence() == null) { return }
+  Map owner = new HashMap(atomicState.dabV2Sequence)
+  if (data.nextChunk != owner.nextChunk || !(owner.zoneQueue instanceof List)) { return }
+  owner.nextChunk++
+  owner.heartbeat = now()
+  atomicState.dabV2Sequence = owner
+  List queue = new ArrayList((List) owner.zoneQueue)
+  try {
+    int processed = 0
+    while (!queue.isEmpty() && processed < DABV2_ZONES_PER_CHUNK && ownsDabV2Sequence(owner)) {
+      String zoneId = queue.remove(0)?.toString()
+      if (dabV2ZoneExists(zoneId)) {
+        try {
+          evaluateDabV2ZoneById(zoneId)
+        } catch (err) {
+          logError err
+        }
       }
+      processed++
     }
-    processed++
-  }
-  if (!queue.isEmpty()) {
+    if (queue.isEmpty() || !ownsDabV2Sequence(owner)) {
+      finishDabV2Sequence(owner)
+      return
+    }
+    owner.zoneQueue = queue
+    owner.heartbeat = now()
+    atomicState.dabV2Sequence = owner
     runInMillis(DABV2_ZONE_CHUNK_DELAY_MS, 'runDabV2ZonedEvaluateChunk',
-                [overwrite: true, data: [zoneQueue: queue]])
+      [overwrite: true, data: dabV2ChunkTicket(owner)])
+  } catch (err) {
+    finishDabV2Sequence(owner)
+    logError err
   }
+}
+
+private Long nextDabV2WorkId() {
+  Long id = ((atomicState?.dabV2WorkId ?: 0L) as Long) + 1L
+  atomicState.dabV2WorkId = id
+  return id
+}
+
+private Map activeDabV2Sequence() {
+  Map sequence = atomicState?.dabV2Sequence as Map
+  if (!isDabV2CurrentGeneration(sequence?.generation) || sequence?.heartbeat == null) { return null }
+  Long age = now() - (sequence.heartbeat as Long)
+  return age >= 0L && age < EVAL_GUARD_TTL_MS ? sequence : null
+}
+
+private Map beginDabV2Sequence(List queue = null) {
+  if (!settings?.dabEnabled || !isDabV2Selected()) { return null }
+  if (activeDabV2Sequence() != null) {
+    atomicState.dabV2PendingEvaluation = true
+    return null
+  }
+  atomicState.remove('dabV2PendingEvaluation')
+  Map owner = [owner: nextDabV2WorkId(), generation: dabV2ConfigGeneration(),
+    heartbeat: now(), nextChunk: 0, zoneQueue: queue == null ? null : new ArrayList(queue)]
+  atomicState.dabV2Sequence = owner
+  return owner
+}
+
+private boolean ownsDabV2Sequence(Map owner) {
+  return settings?.dabEnabled && isDabV2Selected() && isDabV2CurrentGeneration(owner?.generation) &&
+    owner?.owner != null && atomicState?.dabV2Sequence?.owner == owner.owner
+}
+
+private void finishDabV2Sequence(Map owner) {
+  if (!ownsDabV2Sequence(owner)) { return }
+  atomicState.remove('dabV2Sequence')
+  if (atomicState?.dabV2PendingEvaluation) {
+    atomicState.remove('dabV2PendingEvaluation')
+    requestDabV2Evaluation(POST_STATE_CHANGE_DELAY_MS)
+  }
+}
+
+private Map dabV2ValidateCycleAnchor(Map previous, BigDecimal setpointC, generation) {
+  if (previous?.anchorTargets == null) { return previous }
+  if (previous.setpointC == setpointC && previous.generation == generation) { return previous }
+  // A different target or vent configuration calls for a new comfort plan.
+  return previous + [anchorTargets: null, targets: null, mode: null]
+}
+
+private Map dabV2CycleSnapshot(Map result, BigDecimal setpointC, generation) {
+  return [mode: result.mode, cycleId: result.cycleId, lastActiveMode: result.lastActiveMode,
+    anchorTargets: result.anchorTargets, idleSinceMs: result.idleSinceMs, predictedSpreadC: result.predictedSpreadC,
+    missingSetpointAction: result.missingSetpointAction, setpointC: setpointC, generation: generation]
+}
+
+private Map dabV2DispatchContext(Map owner, String scope, String zoneId, cycleId, String action, BigDecimal setpointC) {
+  return [strategy: STRATEGY_BALANCE, scope: scope, zoneId: zoneId, generation: owner.generation,
+    owner: owner.owner, cycleId: cycleId, action: action, setpointC: setpointC]
+}
+
+private boolean canSendAutomatedVentCommand(Map context, String ventId) {
+  if (!settings?.dabEnabled || context?.strategy != getDabV2ControlStrategy() ||
+      !isDabV2CurrentGeneration(context.generation) || !ventId) { return false }
+  if (context.strategy == STRATEGY_LEGACY) {
+    return context.cycleId == atomicState?.thermostat1State?.cycleId &&
+      dabV2InventoryContainsVent(atomicState?.ventsByRoomId, ventId)
+  }
+  if (context.intentId != null) {
+    Map intent = atomicState?.dabV2VentIntents?.get(ventId) as Map
+    if (intent?.id != context.intentId || intent.pending != true) { return false }
+    def thermostat = getZoneThermostat(context.zoneId?.toString() ?: 'default')
+    String action = thermostatEvaluateAction(thermostat)
+    if (action != context.action) { return false }
+    String mode = resolveDabV2HvacAction(action)
+    String direction = dabV2SetpointDirection(mode, action, dabV2DispatchCycle(context))
+    if (context.setpointC != getThermostatSetpoint(direction, thermostat)) { return false }
+  }
+  if (context.scope == 'flat' && !dabV2HasExplicitZones()) {
+    return context.cycleId != null && context.cycleId == atomicState?.dabV2Cycle?.cycleId &&
+      dabV2InventoryContainsVent(getDabV2FlatVentsByRoomId(), ventId)
+  }
+  if (context.scope != 'zone' || !dabV2ZoneExists(context.zoneId as String)) { return false }
+  Map zone = state.zones[context.zoneId] as Map
+  return context.cycleId != null && context.cycleId == zone.dabV2Cycle?.cycleId &&
+    (zone.assignedVentIds ?: []).contains(ventId) && dabV2InventoryContainsVent(atomicState?.ventsByRoomId, ventId)
+}
+
+private Map dabV2DispatchCycle(Map context) {
+  return (context?.scope == 'zone' ? state?.zones?.get(context.zoneId)?.dabV2Cycle : atomicState?.dabV2Cycle) as Map
+}
+
+private String dabV2DispatchScope(Map context) {
+  return context?.scope == 'zone' ? "zone:${context.zoneId}".toString() : 'flat'
+}
+
+private boolean dabV2InventoryContainsVent(inventory, String ventId) {
+  if (!(inventory instanceof Map)) { return false }
+  for (ventIds in inventory.values()) {
+    if (ventIds instanceof List ? ventIds.contains(ventId) : ventIds == ventId) { return true }
+  }
+  return false
 }
 
 // Run one independent DAB control loop for a single zone. Builds the PURE
@@ -2168,6 +2486,9 @@ def runDabV2ZonedEvaluateChunk(Map data = null) {
 // dispatches the zone's own targets. Wrapped so a transient evaluate failure
 // still leaves the zone's model slice stamped at schema v2.
 private void evaluateDabV2ZoneById(String zoneId) {
+  if (!settings?.dabEnabled || !isDabV2Selected() || !dabV2ZoneExists(zoneId)) { return }
+  Map owner = atomicState?.dabV2Sequence as Map
+  if (!ownsDabV2Sequence(owner)) { return }
   Map zones = (state?.zones instanceof Map) ? (Map) state.zones : [:]
   Map zone = (zones[zoneId] instanceof Map) ? (Map) zones[zoneId] : [:]
 
@@ -2181,20 +2502,19 @@ private void evaluateDabV2ZoneById(String zoneId) {
 
   try {
     if (!zoneVentsByRoomId.isEmpty()) {
-      def thermostat = (zone?.thermostat != null) ? zone.thermostat : settings?.thermostat1
+      def thermostat = getZoneThermostat(zoneId)
       // R6.2: resolved WITH the fan mode so an idle+fan-on state reaches the
       // circulation path as the canonical 'fan only' action.
       def action = thermostatEvaluateAction(thermostat)
       String mode = resolveDabV2HvacAction(action)
-      // Setpoint is read in the active conditioning direction (idle/fan zones
-      // still need it for the bounded pre-adjust trigger).
-      String setpointMode = (mode == HEATING) ? HEATING : COOLING
-      BigDecimal setpointC = getThermostatSetpoint(setpointMode)
-      if (setpointC != null) {
-        List roomData = gatherDabV2ZoneRoomData(zoneVentsByRoomId, mode)
-        if (roomData) {
+      Map prevCycle = (zone?.dabV2Cycle in Map) ? (Map) zone.dabV2Cycle : null
+      String setpointMode = dabV2SetpointDirection(mode, action, prevCycle)
+      BigDecimal setpointC = getThermostatSetpoint(setpointMode, thermostat)
+      prevCycle = dabV2ValidateCycleAnchor(prevCycle, setpointC, owner.generation)
+      List roomData = setpointC == null ? gatherDabV2SafetyRoomData(zoneVentsByRoomId) :
+        gatherDabV2ZoneRoomData(zoneVentsByRoomId, setpointMode)
+      if (roomData) {
           Map ctxInputs = buildDabV2ContextInputs()
-          Map prevCycle = (zone?.dabV2Cycle in Map) ? (Map) zone.dabV2Cycle : null
           // Floor THIS zone on its OWN safetyFloorPct (read from its own slice)
           // so sfApply enforces the zone's own floor over only its own vents —
           // no cross-zone airflow accumulator (R2.10/R2.11/R8.3).
@@ -2202,24 +2522,52 @@ private void evaluateDabV2ZoneById(String zoneId) {
           Map zoneResult = evaluateDabV2Zone(roomData, setpointC, action, zoneConfig, ctxInputs, prevCycle)
           // Persist this zone's OWN cycle bookkeeping under its OWN slice so one
           // zone's cycle state never bleeds into another's.
-          zone.dabV2Cycle = [mode: zoneResult.mode, cycleId: zoneResult.cycleId,
-              lastActiveMode: zoneResult.lastActiveMode, anchorTargets: zoneResult.anchorTargets,
-              idleSinceMs: zoneResult.idleSinceMs, predictedSpreadC: zoneResult.predictedSpreadC]
+          if (!ownsDabV2Sequence(owner)) { return }
+          zone.dabV2Cycle = dabV2CycleSnapshot(zoneResult, setpointC, owner.generation)
           zones[zoneId] = zone
           state.zones = zones
+          zoneResult.dispatchContext = dabV2DispatchContext(owner, 'zone', zoneId, zoneResult.cycleId, action, setpointC)
           dispatchDabV2Targets(zoneResult, roomData)
           // R13/R14 (forum #392): publish the opt-in diagnostics from this
           // zone's OWN model. Per-room devices are room-keyed so zones coexist;
           // the single summary device reflects the most recently evaluated zone.
           publishDabV2Diagnostics(zoneResult, roomData, model, setpointC)
-        }
       }
     }
   } finally {
     // Persist this zone's model back to ONLY its own slice (R2.8). Even on a
     // no-op cycle this keeps the slice stamped at schema v2.
-    saveDabV2Model(zoneId, model)
+    if (ownsDabV2Sequence(owner) && dabV2ZoneExists(zoneId)) { saveDabV2Model(zoneId, model) }
   }
+}
+
+// Safety and circulation still need ownership, aperture, and activity when
+// there is no temperature target. They do not depend on room temperature.
+private List gatherDabV2SafetyRoomData(Map ventsByRoomId) {
+  List rooms = []
+  for (entry in (ventsByRoomId ?: [:]).entrySet()) {
+    if (entry.key == null) { continue }
+    List ids = entry.value instanceof List ? entry.value : [entry.value]
+    List available = []
+    boolean active = true
+    BigDecimal currentOpen = null
+    for (ventId in ids) {
+      def vent = getChildDevice(ventId)
+      if (vent == null) { continue }
+      if (available.isEmpty()) {
+        active = coerceBoolean(vent.currentValue('room-active'), true)
+      }
+      def raw = vent.currentValue('percent-open')
+      BigDecimal aperture = isDabV2UsableNumber(raw) ? (raw as BigDecimal) : 0.0G
+      if (currentOpen == null || aperture < currentOpen) { currentOpen = aperture }
+      available.add(ventId)
+    }
+    if (available) {
+      rooms << [roomId: entry.key.toString(), ventIds: available, active: active,
+        currentOpen: currentOpen]
+    }
+  }
+  return rooms
 }
 
 // Build a room-id -> [ventIds] map restricted to ONLY the given commandable vent
@@ -2486,9 +2834,9 @@ Map resolveDabV2CycleAnchor(prevMode, String newMode, prevCycleId) {
 // Context_Mapper's bounded secondary multipliers to the learned rate.
 List gatherDabV2RoomInputs(List roomData, String mode, BigDecimal setpointC, ctx = null) {
   List inputs = []
-  if (!roomData) { return inputs }
+  if (!roomData || setpointC == null) { return inputs }
   boolean heating = (mode == HEATING)
-  BigDecimal sp = (setpointC ?: 0) as BigDecimal
+  BigDecimal sp = setpointC
   roomData.each { rd ->
     if (rd == null) { return }
     if (!isDabV2UsableNumber(rd.tempC)) { return }   // R21.2 — exclude, no crash
@@ -2526,7 +2874,7 @@ def dabV2AllocSettings(Map config, Map inactive) {
   return dabv2NewAllocSettings([
     safetyFloorPct: (cfg.safetyFloorPct ?: SAFETY_FLOOR_DEFAULT),
     conventionalVents: (cfg.conventionalVents ?: 0) as int,
-    conventionalOpenPct: (cfg.conventionalOpenPct ?: CONVENTIONAL_OPEN_DEFAULT),
+    conventionalOpenPct: (cfg.conventionalOpenPct != null ? cfg.conventionalOpenPct : CONVENTIONAL_OPEN_DEFAULT),
     inactiveOpenPctSum: (inactive?.sum ?: 0),
     inactiveCount: (inactive?.count ?: 0) as int,
     granularity: gran,
@@ -2695,8 +3043,8 @@ boolean dabV2PreAdjustDwellMet(Map prevCycle, Long nowMs, int dwellMin) {
 // setpoint (temp >= setpoint - triggerC); while heating, as it cools back toward
 // the setpoint (temp <= setpoint + triggerC).
 boolean dabV2WithinPreAdjustTrigger(List roomData, BigDecimal setpointC, String mode, BigDecimal triggerC) {
-  if (!roomData) { return false }
-  BigDecimal sp = (setpointC ?: 0) as BigDecimal
+  if (!roomData || setpointC == null) { return false }
+  BigDecimal sp = setpointC
   BigDecimal tol = (triggerC ?: 0) as BigDecimal
   boolean heating = (mode == HEATING)
   return roomData.any { rd ->
@@ -2768,7 +3116,10 @@ private Map dabV2IdleFloorRequiredResult(List roomData, BigDecimal setpointC,
     String mode, Map cfg, Map ctxInputs, Map idleResult) {
   String m = (mode == HEATING || mode == COOLING) ? mode : COOLING
   def ctx = dabV2ContextFrom(ctxInputs)
-  List rooms = gatherDabV2RoomInputs(roomData, m, setpointC, ctx)
+  // Neutral priority makes active rooms eligible for floor correction when no
+  // temperature error is available. This path never sends a comfort move.
+  List rooms = setpointC == null ? (roomData ?: []).collect { it + [signedErrorC: 1.0G] } :
+    gatherDabV2RoomInputs(roomData, m, setpointC, ctx)
   def settings = dabV2AllocSettings(cfg, dabV2InactiveAirflow(rooms))
   Map currentTargets = [:]
   rooms.each { r ->
@@ -2888,6 +3239,10 @@ Map evaluateDabV2Zone(List roomData, BigDecimal setpointC, action,
   Map cfg = config ?: getDabV2Config()
   String mode = resolveDabV2HvacAction(action)
   Long evalNow = (nowMs != null ? nowMs : now()) as Long
+  if (setpointC == null) { return dabV2MissingSetpointResult(action, roomData, cfg, ctxInputs, prevCycle, evalNow) }
+  if (prevCycle?.missingSetpointAction != null) {
+    prevCycle = prevCycle + [mode: null, idleSinceMs: null, anchorTargets: null]
+  }
   if (!isDabV2BalancingAction(mode)) {
     // R6 fan-only / circulation awareness (off by default, R6.9). When enabled
     // and the thermostat reports a circulation operating state, open the zone's
@@ -2915,7 +3270,7 @@ Map evaluateDabV2Zone(List roomData, BigDecimal setpointC, action,
   def settings = dabV2AllocSettings(cfg, dabV2InactiveAirflow(rooms))
 
   // Allocator -> group-normalize -> Safety_Floor (single choke point, R6.5).
-  def alloc = allocAllocate(rooms, (setpointC ?: 0), mode, settings, null)
+  def alloc = allocAllocate(rooms, setpointC, mode, settings, null)
   Map normalized = dabV2GroupNormalize(alloc.targets, settings.granularity)
   // R7.4 minimum vent opening, applied BEFORE the final sfApply so the documented
   // precedence holds: safety floor > inactive-room close > configured minimum
@@ -2945,6 +3300,30 @@ Map evaluateDabV2Zone(List roomData, BigDecimal setpointC, action,
           // to decide reuse (R10.7).
           lastActiveMode: mode, idleSinceMs: null, anchorTargets: safeTargets,
           inactiveClosed: dabV2InactiveClosed(roomData, coerceBoolean(cfg.closeInactiveRooms, true))]
+}
+
+private Map dabV2MissingSetpointResult(action, List roomData, Map cfg, Map ctxInputs, Map prevCycle, Long evalNow) {
+  String rawAction = action?.toString()?.trim()?.toLowerCase()
+  String disposition = rawAction in ['idle', 'fan only'] ? rawAction : 'fail open'
+  Map idleResult = dabV2IdleZoneResult(prevCycle, evalNow)
+  idleResult.missingSetpointAction = disposition
+  idleResult.anchorTargets = null
+  if (prevCycle?.missingSetpointAction != disposition) { idleResult.cycleId = (idleResult.cycleId as Long) + 1L }
+  if (dabv2DetectCirculation(rawAction, null)) {
+    Map circ = dabV2CirculationResult(rawAction, roomData, null, cfg, ctxInputs, idleResult)
+    if (circ != null) { return circ + [missingSetpointAction: disposition, anchorTargets: null] }
+  }
+  if (rawAction in ['idle', 'fan only']) {
+    Map floorOnly = dabV2IdleFloorRequiredResult(roomData, null, idleResult.lastActiveMode as String, cfg, ctxInputs, idleResult)
+    return floorOnly ?: idleResult
+  }
+
+  Map targets = [:]
+  for (room in (roomData ?: [])) {
+    if (room?.roomId != null) { targets[room.roomId] = MAX_PERCENTAGE_OPEN }
+  }
+  return idleResult + [balancing: !targets.isEmpty(), safetyOnly: true, targets: targets,
+    floorRequiredRooms: new LinkedHashSet(targets.keySet())]
 }
 
 // Short-cycle reuse result (R10.7). Returns the prior cycle's ANCHORED targets —
@@ -2996,13 +3375,12 @@ private Map dabV2ReusedAnchorResult(Map prevCycle, String mode, List roomData,
 // nested closure inside dabV2PlanGroupDispatch into a top-level for-loop method:
 // a closure-containing-closure made the Hubitat sandbox recompile the whole app
 // pathologically slowly. Pure arithmetic, no Hubitat APIs.
-private double dabV2DispatchedCombinedAirflow(List candidates) {
-  double sum = 0.0d
-  int vents = 0
+private double dabV2DispatchedCombinedAirflow(List candidates, Map opts) {
+  double sum = (opts?.fixedOpenSum ?: 0) as double
+  int vents = (opts?.fixedVentCount ?: 0) as int
   for (d in (candidates ?: [])) {
     int nv = Math.max(1, (((d.ventIds ?: []) as List).size()))
-    double v = d.apply ? (d.target as double) : (d.currentOpen as double)
-    sum += v * nv
+    sum += d.apply ? (d.target as double) * nv : (d.currentOpenSum as double)
     vents += nv
   }
   return vents > 0 ? (sum / vents) : 0.0d
@@ -3032,7 +3410,8 @@ List dabV2PlanGroupDispatch(Map safeTargets, Set floorRequiredRooms, List rooms,
     if (isDabV2UsableNumber(co)) { current = co as BigDecimal }
     BigDecimal target = (pct == null ? 0 : pct) as BigDecimal
     boolean mustOpen = floorReq.contains(rid) || floorReq.contains(roomId)
-    candidates << [roomId: rid, target: target, currentOpen: current,
+    BigDecimal currentOpenSum = r?.currentOpenSum != null ? r.currentOpenSum as BigDecimal : current * ventIds.size()
+    candidates << [roomId: rid, target: target, currentOpen: current, currentOpenSum: currentOpenSum,
                    ventIds: ventIds, mustOpen: mustOpen, apply: false]
   }
 
@@ -3105,7 +3484,7 @@ List dabV2PlanGroupDispatch(Map safeTargets, Set floorRequiredRooms, List rooms,
   int floorStep = (opts?.granularity != null && (opts.granularity as int) > 0) ? (opts.granularity as int) : 5
   int escGuard = 0
   int escMax = (candidates.size() + 1) * ((int) (100 / floorStep) + 2)
-  while (dabV2DispatchedCombinedAirflow(candidates) < floorThreshold - ESC_EPS && escGuard < escMax) {
+  while (dabV2DispatchedCombinedAirflow(candidates, opts) < floorThreshold - ESC_EPS && escGuard < escMax) {
     escGuard++
     // Phase 1 — cheapest first: APPLY a held OPEN at its existing (comfort) target.
     // Largest airflow gain first so the fewest moves close the floor gap. A held
@@ -3114,9 +3493,8 @@ List dabV2PlanGroupDispatch(Map safeTargets, Set floorRequiredRooms, List rooms,
     double flipGain = 0.0d
     candidates.each { d ->
       if (d.apply) { return }
-      double gain = (d.target as double) - (d.currentOpen as double)
-      if (gain <= ESC_EPS) { return }
-      double weighted = gain * Math.max(1, ((d.ventIds ?: []).size()))
+      double weighted = (d.target as double) * d.ventIds.size() - (d.currentOpenSum as double)
+      if (weighted <= ESC_EPS) { return }
       if (flip == null || weighted > flipGain) { flip = d; flipGain = weighted }
     }
     if (flip != null) { flip.apply = true; flip.mustOpen = true; continue }
@@ -3131,7 +3509,7 @@ List dabV2PlanGroupDispatch(Map safeTargets, Set floorRequiredRooms, List rooms,
     def best = null
     double bestHead = 0.0d
     candidates.each { d ->
-      double cur = d.apply ? (d.target as double) : (d.currentOpen as double)
+      double cur = d.apply ? (d.target as double) : (d.currentOpenSum as double) / d.ventIds.size()
       double head = 100.0d - cur
       if (head <= ESC_EPS) { return }
       if (best == null || head > bestHead ||
@@ -3140,7 +3518,7 @@ List dabV2PlanGroupDispatch(Map safeTargets, Set floorRequiredRooms, List rooms,
       }
     }
     if (best == null) { break }   // every vent already wide open — nothing more to give
-    double baseVal = best.apply ? (best.target as double) : (best.currentOpen as double)
+    double baseVal = best.apply ? (best.target as double) : (best.currentOpenSum as double) / best.ventIds.size()
     best.target = Math.min(100.0d, baseVal + floorStep)
     best.apply = true
     best.mustOpen = true
@@ -3161,99 +3539,182 @@ Map dabV2ExpandGroupTargets(List plan) {
   return out
 }
 
-// Build the dispatch-time per-room view: resolve each room-group's CONFIRMED
-// current aperture from the child vents (the driver's `percent-open` reflects
-// the last confirmed Flair state, R6.11) so the anti-chatter decision and the
-// next allocation use confirmed — never unconfirmed — airflow. Falls back to the
-// caller-supplied room currentOpen when no device is present (off-device tests).
-List dabV2DispatchRoomView(Map safeTargets, List roomData) {
+// Keep the group movement decision, but account for every physical vent's
+// aperture. If a group needs to open, its most closed member drives the gate.
+List dabV2DispatchRoomView(Map safeTargets, List roomData, Set floorReq = [] as Set, Map context = null) {
   Map byRoom = [:]
   (roomData ?: []).each { rd -> if (rd?.roomId != null) { byRoom[rd.roomId as String] = rd } }
   List view = []
-  (safeTargets ?: [:]).each { roomId, pct ->
-    String rid = roomId as String
-    def rd = byRoom[rid]
+  for (entry in (safeTargets ?: [:]).entrySet()) {
+    String rid = entry.key as String
+    Map rd = byRoom[rid] as Map
     List ventIds = (rd?.ventIds ?: [rid])
-    BigDecimal confirmed = null
-    ventIds.each { vid ->
-      def vent = getChildDevice(vid)
-      if (vent != null) {
-        BigDecimal vOpen = (vent.currentValue('percent-open') ?: 0) as BigDecimal
-        // Group current = the MORE-OPEN of the vents (fail toward more-open):
-        // an unconfirmed close on one vent never makes the group look closed.
-        if (confirmed == null || vOpen > confirmed) { confirmed = vOpen }
-      }
+    BigDecimal target = (entry.value ?: 0) as BigDecimal
+    BigDecimal minimum = 100.0G
+    BigDecimal maximum = 0.0G
+    BigDecimal sum = 0.0G
+    Map apertures = [:]
+    for (vid in ventIds) {
+      String ventId = vid.toString()
+      def vent = getChildDevice(ventId)
+      def raw = vent != null ? vent.currentValue('percent-open') : rd?.currentOpen
+      BigDecimal open = context == null ? (dabV2ValidAperture(raw) ?: 0.0G) : dabV2CreditedAperture(ventId)
+      apertures[ventId] = open
+      if (open < minimum) { minimum = open }
+      if (open > maximum) { maximum = open }
+      sum += open
     }
-    if (confirmed == null) {
-      confirmed = isDabV2UsableNumber(rd?.currentOpen) ? (rd.currentOpen as BigDecimal) : 0
-    }
-    view << [roomId: rid, ventIds: ventIds, currentOpen: confirmed]
+    BigDecimal representative = (floorReq.contains(rid) || target - minimum >= maximum - target) ? minimum : maximum
+    view << [roomId: rid, ventIds: ventIds, currentOpen: representative, currentOpenSum: sum, apertures: apertures]
   }
   return view
 }
 
-// Dispatch a zone's floor-safe per-room targets to the Flair vents via async
-// HTTP. One anti-chatter/cooldown decision per room-group (R15.2); every vent in
-// a group gets the identical target (R15.1/15.3); floor-required opens bypass the
-// cooldown (R6.2). Rate-limit compliance and the fail-open retry live in
-// patchVentDevice/handleVentPatch (R21.3/21.4, R6.11). Credentials are never
-// logged (R14.4). The per-group last-move clock is persisted in atomicState.
+private List dabV2OwnedVentIds(Map context) {
+  if (context.scope == 'zone') { return getZoneCommandableVentIds(context.zoneId as String) }
+  List ids = []
+  for (ventIds in (getDabV2FlatVentsByRoomId() ?: [:]).values()) {
+    ids.addAll(ventIds instanceof List ? ventIds : [ventIds])
+  }
+  return ids.unique()
+}
+
+private Map dabV2DispatchConfiguration(Map context) {
+  return context?.scope == 'zone' ? getDabV2ZoneConfig(context.zoneId as String) : getDabV2Config()
+}
+
+private void addDabV2FixedAirflow(Map planOpts, Map context, Map config, List rooms) {
+  Set targeted = [] as Set
+  for (room in rooms) { targeted.addAll(room.ventIds) }
+  int fixedCount = config.conventionalVents as int
+  BigDecimal fixedSum = fixedCount * (config.conventionalOpenPct as BigDecimal)
+  for (ventId in dabV2OwnedVentIds(context)) {
+    if (targeted.contains(ventId)) { continue }
+    fixedCount++
+    fixedSum += dabV2CreditedAperture(ventId.toString())
+  }
+  planOpts.fixedVentCount = fixedCount
+  planOpts.fixedOpenSum = fixedSum
+}
+
+private Map dabV2BuildVentPlan(List plan, List rooms, boolean onlyOpen, Map context) {
+  Map apertures = [:]
+  for (room in rooms) { apertures.putAll(room.apertures as Map) }
+  Map moves = [:]
+  for (d in plan) {
+    int target = roundToNearestMultiple(d.target)
+    for (vid in (d.ventIds ?: [])) {
+      String ventId = vid.toString()
+      BigDecimal aperture = (apertures[ventId] ?: 0) as BigDecimal
+      boolean floorOpen = d.mustOpen && target > aperture
+      if ((onlyOpen || d.mustOpen) && !floorOpen) { continue }
+      int safeTarget = target
+      if (floorOpen && context != null) {
+        // A safety-only move cannot close a vent even if its previous
+        // opening has not been confirmed yet.
+        BigDecimal upper = dabV2UpperAperture(dabV2VentFlow(ventId))
+        safeTarget = Math.max(target, upper.setScale(0, BigDecimal.ROUND_CEILING).intValue())
+      }
+      moves[ventId] = [target: safeTarget, floorOpen: floorOpen, apply: d.apply, roomId: d.roomId]
+    }
+  }
+  return moves
+}
+
+private void reconcileDabV2VentIntents(String scope, Map context, Map moves) {
+  Map intents = new HashMap(atomicState?.dabV2VentIntents ?: [:])
+  for (ventId in new ArrayList(intents.keySet())) {
+    Map oldIntent = intents[ventId] as Map
+    if (oldIntent.scope != scope) { continue }
+    Map move = moves[ventId] as Map
+    Map flow = dabV2VentFlow(ventId.toString())
+    boolean expiredFlight = flow.flight?.id == oldIntent.id && !dabV2VentWriteInFlight(flow)
+    if (move == null || !dabV2MatchesIntent(oldIntent, context, move) || expiredFlight || now() >= (oldIntent.expiresAt ?: 0L)) {
+      intents.remove(ventId)
+    }
+  }
+  atomicState.dabV2VentIntents = intents
+}
+
+private boolean dabV2MatchesIntent(Map intent, Map context, Map move) {
+  return intent?.generation == context.generation && intent?.cycleId == context.cycleId &&
+    intent?.action == context.action && intent?.setpointC == context.setpointC &&
+    intent?.target == move.target && intent?.floorOpen == move.floorOpen
+}
+
+private Map putDabV2VentIntent(String ventId, String scope, Map context, Map move) {
+  Map intents = new HashMap(atomicState?.dabV2VentIntents ?: [:])
+  if (intents[ventId]?.pending == true) { return null }
+  Long id = nextDabV2WorkId()
+  intents[ventId] = [id: id, scope: scope, generation: context.generation,
+    cycleId: context.cycleId, action: context.action, setpointC: context.setpointC,
+    target: move.target, floorOpen: move.floorOpen, pending: true,
+    expiresAt: now() + (HTTP_TIMEOUT_SECS + 60) * 1000L * (MAX_API_RETRY_ATTEMPTS + 1)]
+  atomicState.dabV2VentIntents = intents
+  return context + [intentId: id]
+}
+
+// Preserve one anti-chatter decision per room. An intent follows the newest
+// evaluation, including idle evaluations with no targets, and remains pending
+// only while its async request or bounded retry is outstanding.
 def dispatchDabV2Targets(Map zoneResult, List roomData = null, Map opts = [:]) {
-  if (!zoneResult || !coerceBoolean(zoneResult.balancing, false)) { return }
-  // Stale-cycle drop (R21.7): a delayed dispatch for a cycle that has since been
-  // superseded must not issue conflicting vent commands.
-  if (!dabV2IsCurrentCycle(zoneResult.cycleId)) {
-    log "Dropping stale dispatch for superseded cycle ${zoneResult.cycleId} (current ${atomicState?.cycleSeq})", 2
+  if (!settings?.dabEnabled || !isDabV2Selected() || !zoneResult) { return }
+  Map context = zoneResult.dispatchContext as Map
+  if (context != null ? !ownsDabV2Sequence(context) : !dabV2IsCurrentCycle(zoneResult.cycleId)) {
+    log "Dropping stale dispatch for superseded cycle ${zoneResult.cycleId}", 2
     return
   }
-  Map safeTargets = (zoneResult.targets ?: [:])
-  if (safeTargets.isEmpty()) { return }
-  Set floorReq = (zoneResult.floorRequiredRooms ?: ([] as Set)) as Set
-  def cycleId = zoneResult.cycleId
-  Long nowMs = now()
-  Map lastGroup = new HashMap(atomicState?.lastGroupMoveMs ?: [:])
-  // Idempotent-dispatch log keyed by (cycleId, ventId, target) (R21.7). Reset
-  // when the cycle changes so a new cycle always re-dispatches.
-  Map dispatchLog = (atomicState?.dabV2DispatchLog in Map) ? new HashMap(atomicState.dabV2DispatchLog) : [:]
-  if (dispatchLog.cycleId != cycleId) { dispatchLog = [cycleId: cycleId, keys: []] }
-  List dispatchedKeys = (dispatchLog.keys in List) ? dispatchLog.keys : []
-  List rooms = dabV2DispatchRoomView(safeTargets, roomData)
-  // Supply the zone's clamped safety floor so the planner can escalate any
-  // load-bearing ordinary open the cap/cooldown would otherwise hold below the
-  // floor (Task 6.6; R4.11-R4.14). Caller-supplied opts (e.g. maxMovesPerCycle)
-  // are preserved; an explicit floorPct in opts wins.
-  Map planOpts = (opts == null) ? [:] : new HashMap(opts)
-  if (planOpts.floorPct == null) {
-    planOpts.floorPct = sfClampSafetyFloor(settings?.safetyFloorPct)
+  String scope = dabV2DispatchScope(context)
+  Map safeTargets = coerceBoolean(zoneResult.balancing, false) ? (zoneResult.targets ?: [:]) : [:]
+  if (!safeTargets) {
+    if (context != null) { reconcileDabV2VentIntents(scope, context, [:]) }
+    return
   }
+  Set floorReq = (zoneResult.floorRequiredRooms ?: ([] as Set)) as Set
+  Long nowMs = now()
+  Map records = new HashMap(atomicState?.dabV2DispatchByScope ?: [:])
+  Map previous = (records[scope] ?: [:]) as Map
+  Map lastGroup = new HashMap(previous?.lastGroupMoveMs ?: (scope == 'flat' ? atomicState?.lastGroupMoveMs : null) ?: [:])
+  boolean trackUnscopedTargets = context == null && zoneResult.cycleId != null
+  Map lastTargets = trackUnscopedTargets && previous.cycleId == zoneResult.cycleId ?
+    new HashMap(previous.lastTargets ?: [:]) : [:]
+  List rooms = dabV2DispatchRoomView(safeTargets, roomData, floorReq, context)
+  Map planOpts = new HashMap(opts ?: [:])
+  Map config = dabV2DispatchConfiguration(context)
+  if (planOpts.floorPct == null) { planOpts.floorPct = config.safetyFloorPct }
   if (planOpts.granularity == null && settings?.ventGranularity) {
     planOpts.granularity = settings.ventGranularity.toInteger()
   }
+  if (context != null) { addDabV2FixedAirflow(planOpts, context, config, rooms) }
   List plan = dabV2PlanGroupDispatch(safeTargets, floorReq, rooms, lastGroup, nowMs, planOpts)
-
-  plan.each { d ->
-    if (!d.apply) {
-      log "Anti-chatter: holding room-group '${d.roomId}' at ${d.currentOpen}% (proposed ${d.target}%)", 3
-      return
+  Map moves = dabV2BuildVentPlan(plan, rooms,
+    zoneResult.safetyOnly == true || zoneResult.idleFloorOnly == true, context)
+  if (context != null) { reconcileDabV2VentIntents(scope, context, moves) }
+  for (entry in moves.entrySet()) {
+    String ventId = entry.key
+    Map move = entry.value as Map
+    if (!move.apply || (context != null && !canSendAutomatedVentCommand(context, ventId))) { continue }
+    if (trackUnscopedTargets && lastTargets[ventId] == move.target) { continue }
+    def vent = getChildDevice(ventId)
+    if (vent == null) { continue }
+    Map extra = [floorRequired: move.floorOpen]
+    if (context != null) {
+      Map intentContext = putDabV2VentIntent(ventId, scope, context, move)
+      if (intentContext == null) { continue }
+      extra.automation = intentContext
     }
-    int target = roundToNearestMultiple(d.target)
-    boolean anyDispatched = false
-    (d.ventIds ?: []).each { vid ->
-      String key = dabV2DispatchKey(cycleId, vid, target)
-      if (dispatchedKeys.contains(key)) {
-        log "Idempotent dispatch: skipping duplicate command for vent '${vid}' -> ${target}% (cycle ${cycleId})", 3
-        return
-      }
-      def vent = getChildDevice(vid)
-      if (vent != null) { patchVent(vent, target, [floorRequired: d.mustOpen]) }
-      dispatchedKeys << key
-      anyDispatched = true
+    if (patchVent(vent, move.target, extra) != false) {
+      lastGroup[move.roomId] = nowMs
+      if (trackUnscopedTargets) { lastTargets[ventId] = move.target }
     }
-    if (anyDispatched) { lastGroup[d.roomId] = nowMs }
   }
-  if (atomicState != null) {
-    atomicState.lastGroupMoveMs = lastGroup
-    atomicState.dabV2DispatchLog = [cycleId: cycleId, keys: dispatchedKeys]
+  if (context == null || ownsDabV2Sequence(context)) {
+    records[scope] = [lastGroupMoveMs: lastGroup]
+    if (trackUnscopedTargets) {
+      records[scope].cycleId = zoneResult.cycleId
+      records[scope].lastTargets = lastTargets
+    }
+    atomicState.dabV2DispatchByScope = records
   }
 }
 
@@ -4275,6 +4736,9 @@ def getDataAsync(String uri, String callback, data = null, int retryCount = 0) {
     def httpParams = [ uri: uri, headers: headers, contentType: CONTENT_TYPE, timeout: HTTP_TIMEOUT_SECS ]
     
     try {
+      if (isDabV2Selected() && callback in ['handleDabV2VentReadback', 'handleDeviceGetWithCache'] && data instanceof Map) {
+        data = data + [airflowReadToken: nextDabV2WorkId()]
+      }
       asynchttpGet(callback, httpParams, data)
     } catch (Exception e) {
       log "HTTP GET exception: ${e.message}", 2
@@ -4349,12 +4813,257 @@ def retryGetDataAsyncWrapper(data) {
   }
 }
 
+private BigDecimal dabV2ValidAperture(raw) {
+  if (!isDabV2UsableNumber(raw)) { return null }
+  BigDecimal aperture = raw as BigDecimal
+  return aperture >= 0 && aperture <= 100 ? aperture : null
+}
+
+private Map dabV2VentFlow(String ventId) {
+  return new HashMap((atomicState?.dabV2VentFlow?.get(ventId) ?: [:]) as Map)
+}
+
+private void saveDabV2VentFlow(String ventId, Map flow) {
+  Map all = new HashMap(atomicState?.dabV2VentFlow ?: [:])
+  all[ventId] = flow
+  atomicState.dabV2VentFlow = all
+}
+
+// A pending or inconclusive close immediately reduces the airflow we count.
+// An opening contributes only after Flair reports an aperture.
+private BigDecimal dabV2CreditedAperture(String ventId) {
+  Map flow = dabV2VentFlow(ventId)
+  if (!dabV2VentSampleIsFresh(flow.sampledAt as Long)) { return 0G }
+  BigDecimal observed = (flow.open ?: 0) as BigDecimal
+  return flow.hold == null ? observed : observed.min(flow.hold as BigDecimal)
+}
+
+private boolean dabV2VentSampleIsFresh(Long sampledAt) {
+  if (sampledAt == null) { return false }
+  long currentTime = now()
+  return sampledAt <= currentTime && currentTime - sampledAt <= DABV2_VENT_SAMPLE_MAX_AGE_MS
+}
+
+private boolean dabV2ClosureAllowed(Map context, String ventId, BigDecimal target) {
+  Map cfg = dabV2DispatchConfiguration(context)
+  List owned = dabV2OwnedVentIds(context)
+  int count = (cfg.conventionalVents as int) + owned.size()
+  BigDecimal total = (cfg.conventionalVents as int) * (cfg.conventionalOpenPct as BigDecimal)
+  List missing = []
+  for (id in owned) {
+    String dni = id.toString()
+    BigDecimal open = dabV2CreditedAperture(dni)
+    total += dni == ventId ? open.min(target) : open
+    Map flow = dabV2VentFlow(dni)
+    if (flow.open == null || !dabV2VentSampleIsFresh(flow.sampledAt as Long) || flow.hold != null) { missing.add(dni) }
+  }
+  if (total >= (cfg.safetyFloorPct as BigDecimal) * count) { return true }
+  for (dni in missing) { requestDabV2VentReadback(dni) }
+  return false
+}
+
+private boolean startDabV2VentWrite(String ventId, Map data) {
+  Map flow = dabV2VentFlow(ventId)
+  if (dabV2VentWriteInFlight(flow) || dabV2OtherVentWrites(flow)) { return false }
+  if (flow.flight != null) {
+    flow.remove('flight')
+    flow.readAfter = nextDabV2WorkId()
+    saveDabV2VentFlow(ventId, flow)
+  }
+  BigDecimal target = data.targetOpen as BigDecimal
+  BigDecimal upper = dabV2UpperAperture(flow)
+  boolean mayClose = target < upper
+  if (mayClose && !dabV2ClosureAllowed(data.automation as Map, ventId, target)) { return false }
+  flow.revision = nextDabV2WorkId()
+  flow.lastWriteAt = now()
+  flow.flight = [id: data.automation.intentId, started: flow.lastWriteAt, revision: flow.revision]
+  updateDabV2ApertureBounds(ventId, flow, upper, target)
+  saveDabV2VentFlow(ventId, flow)
+  return true
+}
+
+private void updateDabV2ApertureBounds(String ventId, Map flow, BigDecimal upper, BigDecimal target) {
+  flow.upper = upper.max(target)
+  flow.expectedTarget = target
+  BigDecimal priorClose = flow.closeTarget as BigDecimal
+  if (target < upper) {
+    flow.hold = dabV2CreditedAperture(ventId).min(target)
+    flow.closeTarget = priorClose != null ? priorClose.min(target) : target
+  }
+  // A new target can reopen an old close while still below the possible upper
+  // aperture. Keep the old reservation until a settled measurement confirms it.
+  flow.reopenedTarget = priorClose != null && target > priorClose ? target : null
+}
+
+private BigDecimal dabV2UpperAperture(Map flow) {
+  return (flow.upper != null ? flow.upper : (flow.open != null ? flow.open : 100)) as BigDecimal
+}
+
+private Map dabV2OtherVentWrites(Map flow) {
+  Map active = [:]
+  long expiry = now() - (HTTP_TIMEOUT_SECS + 5) * 1000L
+  for (entry in (flow.otherWrites ?: [:]).entrySet()) {
+    if ((entry.value as Long) > expiry) { active[entry.key] = entry.value }
+  }
+  return active
+}
+
+// Manual and legacy writes keep their normal permission to move a vent.
+// Account for possible decreases immediately so balance cannot spend that airflow.
+private Map noteDabV2OtherVentWrite(String ventId, Map data) {
+  def target = dabV2ValidAperture(data.targetOpen)
+  if (target == null || (!isDabV2Selected() && atomicState?.dabV2VentFlow?.get(ventId) == null)) { return data }
+  Map flow = dabV2VentFlow(ventId)
+  Long revision = nextDabV2WorkId()
+  Map outstanding = dabV2OtherVentWrites(flow)
+  outstanding[revision.toString()] = now()
+  flow.otherWrites = outstanding
+  flow.revision = revision
+  flow.lastWriteAt = now()
+  updateDabV2ApertureBounds(ventId, flow, dabV2UpperAperture(flow), target)
+  saveDabV2VentFlow(ventId, flow)
+  return data + [airflowWriteToken: revision]
+}
+
+private void finishDabV2OtherVentWrite(String ventId, Map data) {
+  if (!ventId || data?.airflowWriteToken == null) { return }
+  Map flow = dabV2VentFlow(ventId)
+  Map outstanding = dabV2OtherVentWrites(flow)
+  outstanding.remove(data.airflowWriteToken.toString())
+  flow.otherWrites = outstanding
+  flow.readAfter = nextDabV2WorkId()
+  saveDabV2VentFlow(ventId, flow)
+  if (isDabV2Selected()) { requestDabV2VentReadback(ventId) }
+}
+
+private boolean dabV2VentWriteInFlight(Map flow) {
+  return flow.flight != null && now() - (flow.flight.started as Long) < (HTTP_TIMEOUT_SECS + 5) * 1000L
+}
+
+private void clearDabV2PendingIntent(String ventId, Map context) {
+  if (context?.intentId == null || !ventId) { return }
+  Map intents = new HashMap(atomicState?.dabV2VentIntents ?: [:])
+  if (intents[ventId]?.id == context.intentId) {
+    intents.remove(ventId)
+    atomicState.dabV2VentIntents = intents
+  }
+}
+
+private boolean finishDabV2VentWrite(String ventId, Map data, BigDecimal reportedOpen) {
+  Map flow = dabV2VentFlow(ventId)
+  if (flow.flight?.id != data.automation.intentId) { return false }
+  flow.remove('flight')
+  flow.readAfter = nextDabV2WorkId()
+  // A PATCH may report the requested target before the motor moves. A low
+  // response can reduce credit, but an opening needs an actual sensor sample.
+  if (reportedOpen != null) {
+    flow.upper = dabV2UpperAperture(flow).max(reportedOpen)
+    flow.hold = dabV2CreditedAperture(ventId).min(reportedOpen)
+  }
+  saveDabV2VentFlow(ventId, flow)
+  return true
+}
+
+private void requestDabV2VentReadback(String ventId) {
+  Map flow = dabV2VentFlow(ventId)
+  long started = now()
+  if (dabV2VentWriteInFlight(flow) || dabV2OtherVentWrites(flow) || (flow.readRequestedAt != null &&
+      started - (flow.readRequestedAt as Long) < HTTP_TIMEOUT_SECS * 1000L)) { return }
+  if (flow.flight != null) {
+    flow.remove('flight')
+    flow.readAfter = nextDabV2WorkId()
+  }
+  flow.readRequestedAt = started
+  saveDabV2VentFlow(ventId, flow)
+  getDataAsync("${BASE_URL}/api/vents/${ventId}/current-reading", 'handleDabV2VentReadback', [ventId: ventId])
+}
+
+private Long dabV2VentSampleTime(raw) {
+  if (!(raw instanceof CharSequence)) { return null }
+  def stamp = raw =~ /(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?(Z|[+-]\d{2}:\d{2})/
+  if (!stamp.matches()) { return null }
+  String offset = stamp.group(3)
+  if (offset != 'Z' && !(offset ==~ /[+-](?:(?:0\d|1[0-7]):[0-5]\d|18:00)/)) { return null }
+  // Flair can send microseconds. Normalize to milliseconds for SimpleDateFormat,
+  // which Hubitat allows in app code.
+  String millis = (stamp.group(2) ?: '').padRight(3, '0').substring(0, 3)
+  def parser = new java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSSXXX")
+  parser.setLenient(false)
+  try {
+    return parser.parse(stamp.group(1) + '.' + millis + offset).time
+  } catch (ignored) {
+    return null
+  }
+}
+
+private boolean acceptDabV2VentReadback(String ventId, Map attributes, readToken) {
+  BigDecimal aperture = dabV2ValidAperture(attributes?.get('percent-open'))
+  if (!ventId || aperture == null || readToken == null) { return false }
+  Long sampledAt = dabV2VentSampleTime(attributes?.get('created-at'))
+  if (sampledAt == null) { return false }
+  long receivedAt = now()
+  Map flow = dabV2VentFlow(ventId)
+  if (dabV2VentWriteInFlight(flow) || dabV2OtherVentWrites(flow) ||
+      (flow.readAfter != null && readToken <= flow.readAfter) ||
+      sampledAt <= (flow.lastWriteAt ?: -1L) || sampledAt <= (flow.sampledAt ?: -1L) ||
+      sampledAt > receivedAt || receivedAt - sampledAt > DABV2_VENT_SAMPLE_MAX_AGE_MS) { return false }
+  BigDecimal credited = dabV2CreditedAperture(ventId)
+  flow.open = aperture
+  flow.sampledAt = sampledAt
+  flow.readAfter = readToken
+  flow.remove('flight')
+  boolean settled = sampledAt >= ((flow.lastWriteAt ?: -60_000L) as Long) + 60_000L
+  boolean closeObserved = flow.closeTarget == null || aperture <= (flow.closeTarget as BigDecimal)
+  boolean reopenObserved = flow.reopenedTarget != null && aperture >= (flow.reopenedTarget as BigDecimal) && settled
+  if (closeObserved || reopenObserved) {
+    flow.remove('closeTarget')
+    flow.remove('reopenedTarget')
+    flow.remove('hold')
+    // An early low sample cannot disprove a higher command still propagating.
+    if (settled || flow.expectedTarget == null || aperture >= (flow.expectedTarget as BigDecimal)) {
+      flow.remove('upper')
+      flow.remove('expectedTarget')
+    }
+  }
+  saveDabV2VentFlow(ventId, flow)
+  if (dabV2CreditedAperture(ventId) > credited) { requestDabV2Evaluation(POST_STATE_CHANGE_DELAY_MS) }
+  return true
+}
+
+def handleDabV2VentReadback(resp, Map data) {
+  decrementActiveRequests()
+  if (!data?.ventId || !isValidResponse(resp)) { return }
+  def payload = safeGetJson(resp, 'handleDabV2VentReadback')
+  Map attributes = payload?.data?.attributes as Map
+  String ventId = data.ventId.toString()
+  if (!acceptDabV2VentReadback(ventId, attributes, data.airflowReadToken)) { return }
+  def raw = attributes['percent-open']
+  def vent = getChildDevice(ventId)
+  if (vent != null) {
+    safeSendEvent(vent, [name: 'percent-open', value: raw])
+    safeSendEvent(vent, [name: 'level', value: raw])
+  }
+}
+
 // Updated patchDataAsync to accept a String callback name with simple throttling.
 // If callback is null, we use a no-op callback.
 def patchDataAsync(String uri, String callback, body, data = null, int retryCount = 0) {
   if (!callback) { callback = 'noOpHandler' }
-  
+  String ventId = callback == 'handleVentPatch' ? data?.device?.getDeviceNetworkId()?.toString() : null
+  boolean balanceWrite = ventId != null && data?.automation?.intentId != null
+  if (ventId != null) { data = data + [ventCommandSchema: 1] }
+  if (callback == 'handleVentPatch' && data?.automation != null &&
+      !canSendAutomatedVentCommand(data.automation, ventId)) {
+    dropObsoleteVentCommand(data)
+    return false
+  }
+
   if (canMakeRequest()) {
+    if (balanceWrite && !startDabV2VentWrite(ventId, data)) {
+      clearDabV2PendingIntent(ventId, data.automation)
+      return false
+    }
+    if (ventId != null && !balanceWrite) { data = noteDabV2OtherVentWrite(ventId, data) }
     incrementActiveRequests()
     def headers = [ Authorization: "Bearer ${state.flairAccessToken}" ]
     def httpParams = [
@@ -4368,11 +5077,18 @@ def patchDataAsync(String uri, String callback, body, data = null, int retryCoun
     
     try {
       asynchttpPatch(callback, httpParams, data)
+      return true
     } catch (Exception e) {
       log "HTTP PATCH exception: ${e.message}", 2
-      // Decrement on exception since the request didn't actually happen
       decrementActiveRequests()
-      return
+      if (balanceWrite) {
+        finishDabV2VentWrite(ventId, data, null)
+        clearDabV2PendingIntent(ventId, data.automation)
+        requestDabV2VentReadback(ventId)
+      } else if (ventId != null) {
+        finishDabV2OtherVentWrite(ventId, data as Map)
+      }
+      return false
     }
   } else {
     if (retryCount < MAX_API_RETRY_ATTEMPTS) {
@@ -4382,9 +5098,11 @@ def patchDataAsync(String uri, String callback, body, data = null, int retryCoun
                        data: sanitizeRetryData(data), retryCount: retryCount + 1]
       runInMillis(dabv2BackoffIntervalMs(retryCount, null), 'retryPatchDataAsyncWrapper',
                   [overwrite: false, data: retryData])
-    } else {
-      logError "patchDataAsync failed after ${MAX_API_RETRY_ATTEMPTS} retries for URI: ${uri}"
+      return true
     }
+    if (balanceWrite) { clearDabV2PendingIntent(ventId, data.automation) }
+    logError "patchDataAsync failed after ${MAX_API_RETRY_ATTEMPTS} retries for URI: ${uri}"
+    return false
   }
 }
 
@@ -4394,9 +5112,16 @@ def retryPatchDataAsyncWrapper(data) {
     logError "retryPatchDataAsyncWrapper called with invalid data: ${data}"
     return
   }
+  if (data.callback == 'handleVentPatch' && data.data?.ventCommandSchema != 1) {
+    log 'Dropping a queued vent command from before retry validation was installed', 2
+    return
+  }
   // Rehydrate a sanitized deviceId back into the live child wrapper (forum #382).
   def retryPayload = rehydrateRetryData(data.data)
-  if (data.data != null && retryPayload == null) { return }
+  if (data.data != null && retryPayload == null) {
+    if (data.data.automation != null) { dropObsoleteVentCommand(data.data) }
+    return
+  }
   patchDataAsync(data.uri, data.callback, data.body, retryPayload, data.retryCount)
 }
 
@@ -5244,6 +5969,10 @@ def handleDeviceGetWithCache(resp, data) {
         log "Cached device reading for ${cacheKey}", 3
       }
       
+      Map attributes = deviceData?.data?.attributes as Map
+      if (acceptDabV2VentReadback(data.device.getDeviceNetworkId()?.toString(), attributes, data.airflowReadToken)) {
+        safeSendEvent(data.device, [name: 'percent-open', value: attributes['percent-open']])
+      }
       processVentTraits(data.device, deviceData)
     } else {
       // Handle hub load exceptions specifically
@@ -5774,13 +6503,25 @@ def retryGetStructureDataWrapper(data) {
 
 def patchVentDevice(device, percentOpen, Map extra = [:]) {
   def pOpen = Math.min(100, Math.max(0, percentOpen as int))
-  def currentOpen = (device?.currentValue('percent-open') ?: 0).toInteger()
-  if (pOpen == currentOpen) {
+  String deviceId = device.getDeviceNetworkId()?.toString()
+  Map context = extra?.automation as Map
+  Map flow = dabV2VentFlow(deviceId)
+  boolean balanceWrite = context?.intentId != null
+  def currentOpen = balanceWrite ? flow.open : (device.currentValue('percent-open') ?: 0).toInteger()
+  boolean currentOpenFresh = !balanceWrite || dabV2VentSampleIsFresh(flow.sampledAt as Long)
+  // A sample can show an opening reached while its prior close is still held.
+  // Repeating the same command here would keep restarting the settling interval.
+  boolean pendingTargetObserved = balanceWrite && currentOpenFresh && flow.expectedTarget == pOpen && flow.sampledAt != null &&
+    flow.lastWriteAt != null && flow.sampledAt > flow.lastWriteAt
+  // Even if the driver still displays the old level, honor a manual reversal
+  // while a preceding write may still move the vent away from that level.
+  if (currentOpenFresh && pOpen == currentOpen &&
+      ((flow.hold == null && flow.upper == null) || pendingTargetObserved)) {
+    clearDabV2PendingIntent(deviceId, context)
     log "Keeping ${device} percent open unchanged at ${pOpen}%", 3
-    return
+    return false
   }
   log "Setting ${device} percent open from ${currentOpen} to ${pOpen}%", 3
-  def deviceId = device.getDeviceNetworkId()
   def uri = "${BASE_URL}/api/vents/${deviceId}"
   def body = [ data: [ type: 'vents', attributes: [ 'percent-open': pOpen ] ] ]
 
@@ -5788,12 +6529,28 @@ def patchVentDevice(device, percentOpen, Map extra = [:]) {
   // metadata (e.g. floorRequired) so the failure path can fail-open (R6.11).
   def callbackData = [device: device, targetOpen: pOpen]
   if (extra) { callbackData.putAll(extra) }
-  patchDataAsync(uri, 'handleVentPatch', body, callbackData)
+  return patchDataAsync(uri, 'handleVentPatch', body, callbackData)
 }
 
-// Keep the old method name for backward compatibility
-def patchVent(device, percentOpen, Map extra = [:]) {
-  patchVentDevice(device, percentOpen, extra)
+// A child driver can call the parent from outside the app's singleThreaded
+// handlers. Hand off manual commands before reading or changing airflow state
+// so a manual write cannot interleave with an automated close's check and send.
+def patchVent(device, percentOpen) {
+  String deviceId = device?.getDeviceNetworkId()?.toString()
+  if (!deviceId || !isDabV2UsableNumber(percentOpen)) { return false }
+  int targetOpen = Math.min(100, Math.max(0, percentOpen as int))
+  runInMillis(100, 'applyManualVentCommand', [overwrite: false, data: [deviceId: deviceId, targetOpen: targetOpen]])
+  return true
+}
+
+void applyManualVentCommand(Map data) {
+  if (!data?.deviceId || data.targetOpen == null) { return }
+  def vent = getChildDevice(data.deviceId.toString())
+  if (vent != null) { patchVentDevice(vent, data.targetOpen) }
+}
+
+def patchVent(device, percentOpen, Map extra) {
+  return patchVentDevice(device, percentOpen, extra)
 }
 
 // --- Anti-chatter gate (Task 2.3, F-03 / DC-2) -----------------------------
@@ -5850,8 +6607,15 @@ Set computeFloorRequiredVentIds(Map baseTargets, Map paddedTargets) {
 
 def handleVentPatch(resp, data) {
   decrementActiveRequests()  // Always decrement when response comes back
+  if (data?.automation?.intentId != null) {
+    handleDabV2VentWrite(resp, data as Map)
+    return
+  }
+  if (data?.airflowWriteToken != null) {
+    finishDabV2OtherVentWrite(data.device?.getDeviceNetworkId()?.toString(), data as Map)
+  }
   if (!isValidResponse(resp) || !data) {
-    if (resp instanceof Exception || resp.toString().contains('LimitExceededException')) {
+    if (resp instanceof Exception || resp?.toString()?.contains('LimitExceededException')) {
       log "Vent patch failed due to hub load: ${resp.toString()}", 2
     } else {
       log "Vent patch failed - invalid response or data", 2
@@ -5861,14 +6625,16 @@ def handleVentPatch(resp, data) {
     // A failed/unconfirmed CLOSE is intentionally NOT retried and NOT recorded as
     // confirmed (percent-open is only updated on success below), so it is never
     // treated as reduced airflow in the next allocation.
-    if (data?.floorRequired) {
+    if (data?.floorRequired && data.ventCommandSchema == 1) {
       def dev = null
       if (data.device?.getDeviceNetworkId) { dev = data.device }
       else if (data.device?.deviceNetworkId) { dev = getChildDevice(data.device.deviceNetworkId) }
       int attempts = (data.failOpenRetries ?: 0) as int
       if (dev != null && attempts < MAX_API_RETRY_ATTEMPTS) {
         log "Fail-open: retrying floor-required open of ${dev} to ${data.targetOpen}% (attempt ${attempts + 1})", 2
-        patchVentDevice(dev, data.targetOpen, [floorRequired: true, failOpenRetries: attempts + 1])
+        Map extra = [floorRequired: true, failOpenRetries: attempts + 1]
+        if (data.automation != null) { extra.automation = data.automation }
+        patchVentDevice(dev, data.targetOpen, extra)
       } else if (dev != null) {
         logError "Fail-open: floor-required open of ${dev} failed after ${MAX_API_RETRY_ATTEMPTS} retries"
       }
@@ -5899,7 +6665,7 @@ def handleVentPatch(resp, data) {
   }
   
   // Update local state ONLY after successful API response
-  if (data.targetOpen != null) {
+  if (data.targetOpen != null && respJson?.data?.attributes?.get('percent-open') == null) {
     try {
       safeSendEvent(device, [name: 'percent-open', value: data.targetOpen])
       safeSendEvent(device, [name: 'level', value: data.targetOpen])
@@ -5908,6 +6674,42 @@ def handleVentPatch(resp, data) {
       log "Error updating device state: ${e.message}", 2
     }
   }
+}
+
+private void handleDabV2VentWrite(resp, Map data) {
+  def device = data.device
+  String ventId = device?.getDeviceNetworkId()?.toString()
+  if (!ventId) { return }
+  boolean success = isValidResponse(resp)
+  def payload = success ? safeGetJson(resp, 'handleVentPatch') : null
+  BigDecimal reported = dabV2ValidAperture(payload?.data?.attributes?.get('percent-open'))
+  Map flow = dabV2VentFlow(ventId)
+  boolean uncontested = flow.revision == flow.flight?.revision
+  if (!finishDabV2VentWrite(ventId, data, reported)) { return }
+  boolean current = uncontested && canSendAutomatedVentCommand(data.automation as Map, ventId)
+  int attempts = (data.failOpenRetries ?: 0) as int
+  if (!success && current && data.floorRequired && attempts < MAX_API_RETRY_ATTEMPTS) {
+    patchVentDevice(device, data.targetOpen, [automation: data.automation,
+      floorRequired: true, failOpenRetries: attempts + 1])
+    return
+  }
+  clearDabV2PendingIntent(ventId, data.automation as Map)
+  if (success && current) {
+    // Retain the optimistic empty-body UI update for compatibility. The
+    // transport ledger only counts a value explicitly reported by Flair.
+    def display = reported != null ? reported : data.targetOpen
+    safeSendEvent(device, [name: 'percent-open', value: display])
+    safeSendEvent(device, [name: 'level', value: display])
+  }
+  requestDabV2VentReadback(ventId)
+  if (!current) { requestDabV2Evaluation(POST_STATE_CHANGE_DELAY_MS) }
+}
+
+private void dropObsoleteVentCommand(Map data) {
+  String ventId = (data.deviceId ?: data.device?.getDeviceNetworkId())?.toString()
+  clearDabV2PendingIntent(ventId, data.automation as Map)
+  log 'Dropping an obsolete automated vent command after a control or configuration change', 2
+  if (data.floorRequired) { requestDabV2Evaluation(POST_STATE_CHANGE_DELAY_MS) }
 }
 
 def patchRoom(device, active) {
@@ -6001,12 +6803,14 @@ Map dabV2BuildPerRoomTargetC(roomData, sharedSetpointC) {
 }
 
 def thermostat1ChangeTemp(evt) {
+  if (!settings?.dabEnabled || !isLegacyDabSelected()) { return }
   log "Thermostat changed temp to: ${evt.value}", 2
   def temp = settings?.thermostat1?.currentValue('temperature')
   def coolingSetpoint = settings?.thermostat1?.currentValue('coolingSetpoint') ?: 0
   def heatingSetpoint = settings?.thermostat1?.currentValue('heatingSetpoint') ?: 0
   String hvacMode = calculateHvacMode(temp, coolingSetpoint, heatingSetpoint)
   def thermostatSetpoint = getThermostatSetpoint(hvacMode)
+  if (!isDabV2UsableNumber(temp) || thermostatSetpoint == null) { return }
   
   // Apply hysteresis to prevent frequent cycling
   def lastSignificantTemp = atomicState.lastSignificantTemp ?: temp
@@ -6048,7 +6852,7 @@ def isThermostatAboutToChangeState(String hvacMode, BigDecimal setpoint, BigDeci
 // ONLY when an evaluate actually runs, mirroring the gate's documented contract.
 def thermostat1FanModeHandler(evt) {
   log "Thermostat fan mode changed to: ${evt.value}", 3
-  if (!settings?.dabEnabled || !getDabV2CirculationEnabled()) { return }
+  if (!settings?.dabEnabled || !isLegacyDabSelected() || !getDabV2CirculationEnabled()) { return }
   Long nowMs = now()
   Long lastMs = atomicState?.dabV2LastCirculationChangeMs as Long
   Long debounceMs = (getDabV2CirculationDebounceSec() as long) * 1000L
@@ -6062,7 +6866,12 @@ def thermostat1FanModeHandler(evt) {
 
 def thermostat1ChangeStateHandler(evt) {
   log "Thermostat changed state to: ${evt.value}", 3
+  if (!isLegacyDabSelected()) { return }
   def hvacMode = evt.value in [PENDING_COOL, PENDING_HEAT] ? (evt.value == PENDING_COOL ? COOLING : HEATING) : evt.value
+  if (!settings?.dabEnabled) {
+    updateDevicePollingInterval(hvacMode in [HEATING, COOLING] ? POLLING_INTERVAL_ACTIVE : POLLING_INTERVAL_IDLE)
+    return
+  }
   switch (hvacMode) {
     case COOLING:
     case HEATING:
@@ -6122,7 +6931,35 @@ def thermostat1ChangeStateHandler(evt) {
   }
 }
 
+private void requestDabV2Evaluation(Long delayMs) {
+  if (!settings?.dabEnabled || !isDabV2Selected()) { return }
+  if (activeDabV2Sequence() != null) {
+    atomicState.dabV2PendingEvaluation = true
+    return
+  }
+  if (isDabV2CurrentGeneration(atomicState?.dabV2Prompt?.generation)) { return }
+  Map ticket = [generation: dabV2ConfigGeneration(), ticket: nextDabV2WorkId()]
+  atomicState.dabV2Prompt = ticket
+  runInMillis(delayMs, 'runPromptDabV2Evaluate', [overwrite: true, data: ticket])
+}
+
+void runPromptDabV2Evaluate(Map data = null) {
+  if (!settings?.dabEnabled || !isDabV2Selected() ||
+      !isDabV2CurrentGeneration(data?.generation) || data != atomicState?.dabV2Prompt) { return }
+  atomicState.remove('dabV2Prompt')
+  selectAndRunDabV2Evaluate()
+}
+
+private void stopLegacyDabJobs() {
+  unschedule('initializeRoomStates')
+  unschedule('finalizeRoomStates')
+  unschedule('evaluateRebalancingVents')
+  unschedule('reBalanceVents')
+  atomicState?.remove('thermostat1State')
+}
+
 def reBalanceVents() {
+  if (!settings?.dabEnabled || !isLegacyDabSelected()) { return }
   log 'Rebalancing Vents!!!', 3
   def params = [
     ventIdsByRoomId: atomicState.ventsByRoomId,
@@ -6137,10 +6974,11 @@ def reBalanceVents() {
 }
 
 def evaluateRebalancingVents() {
-  if (!atomicState.thermostat1State) { return }
+  if (!settings?.dabEnabled || !isLegacyDabSelected() || !atomicState.thermostat1State) { return }
   def ventIdsByRoomId = atomicState.ventsByRoomId
   String hvacMode = atomicState.thermostat1State?.mode
   def setPoint = getThermostatSetpoint(hvacMode)
+  if (setPoint == null) { return }
 
   ventIdsByRoomId.each { roomId, ventIds ->
     for (ventId in ventIds) {
@@ -6169,6 +7007,7 @@ def evaluateRebalancingVents() {
 }
 
 def finalizeRoomStates(data) {
+  if (!settings?.dabEnabled || !isLegacyDabSelected()) { return }
   // Cycle-identity guard (R21.7, F-01 / DC-3): a finalize scheduled for a cycle
   // that has since been superseded by a newer cycle must be a no-op, so a stale
   // pending finalize (e.g. across a rapid active -> idle -> active transition
@@ -6253,8 +7092,9 @@ def finalizeRoomStates(data) {
           log "New rate for ${roomName} is ${newRate}", 3
           
           // Check if room is already at or beyond setpoint
-          def isAtSetpoint = hasRoomReachedSetpoint(data.hvacMode, 
-              getThermostatSetpoint(data.hvacMode), currentTemp)
+          def setpoint = getThermostatSetpoint(data.hvacMode)
+          if (setpoint == null) { continue }
+          def isAtSetpoint = hasRoomReachedSetpoint(data.hvacMode, setpoint, currentTemp)
           
           if (isAtSetpoint && currentRate > 0) {
             // Room is already at setpoint - maintain last known efficiency
@@ -6309,7 +7149,7 @@ def finalizeRoomStates(data) {
 }
 
 def recordStartingTemperatures() {
-  if (!atomicState.ventsByRoomId) { return }
+  if (!settings?.dabEnabled || !isLegacyDabSelected() || !atomicState.ventsByRoomId) { return }
   log "Recording starting temperatures for all rooms", 2
   atomicState.ventsByRoomId.each { roomId, ventIds ->
     ventIds.each { ventId ->
@@ -6333,12 +7173,14 @@ def recordStartingTemperatures() {
 }
 
 def initializeRoomStates(String hvacMode) {
-  if (!settings.dabEnabled) { return }
+  if (!settings?.dabEnabled || !isLegacyDabSelected()) { return }
   log "Initializing room states - hvac mode: ${hvacMode}", 3
   if (!atomicState.ventsByRoomId) { return }
   
   BigDecimal setpoint = getThermostatSetpoint(hvacMode)
-  if (!setpoint) { return }
+  if (setpoint == null) { return }
+  Map automation = [strategy: STRATEGY_LEGACY, generation: dabV2ConfigGeneration(),
+    cycleId: atomicState?.thermostat1State?.cycleId]
   atomicStateUpdate('thermostat1State', 'startedCycle', now())
   def rateAndTempPerVentId = getAttribsPerVentId(atomicState.ventsByRoomId, hvacMode)
   
@@ -6350,7 +7192,7 @@ def initializeRoomStates(String hvacMode) {
   }
   if (longestTimeToTarget == 0) {
     log "Opening all vents (setpoint: ${setpoint})", 3
-    openAllVents(atomicState.ventsByRoomId, MAX_PERCENTAGE_OPEN as int)
+    openAllVents(atomicState.ventsByRoomId, MAX_PERCENTAGE_OPEN as int, automation)
     return
   }
   log "Initializing room states - setpoint: ${setpoint}, longestTimeToTarget: ${roundBigDecimal(longestTimeToTarget)}", 3
@@ -6387,7 +7229,7 @@ def initializeRoomStates(String hvacMode) {
       log "Anti-chatter: holding '${vent}' at ${currentOpen}% (proposed ${target}%)", 3
       return
     }
-    patchVent(vent, target)
+    patchVent(vent, target, [automation: automation, floorRequired: floorRequired.contains(ventId)])
     lastMoveMap[ventId] = nowMs
   }
   if (atomicState != null) { atomicState.lastVentMoveMs = lastMoveMap }

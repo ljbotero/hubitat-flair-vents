@@ -23,7 +23,7 @@ import groovy.transform.Field
 
 // Driver version string, surfaced on the device detail page so it can be
 // reported in support requests (R7.1, R7.3, R7.5).
-@Field static final String VERSION = '0.236'
+@Field static final String VERSION = '0.242'
 
 metadata {
     definition(name: 'Flair vents', namespace: 'bot.flair', author:  'Jaime Botero') {

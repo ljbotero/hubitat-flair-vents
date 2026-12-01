@@ -101,7 +101,7 @@ class CirculationNoLearningPropertySpec extends Specification {
     def sandbox = new HubitatAppSandbox(APP_FILE)
     def script = sandbox.run('api': executorApi,
       'validationFlags': VALIDATION_FLAGS,
-      'userSettingValues': [debugLevel: 1, circulationEnabled: true,
+      'userSettingValues': [debugLevel: 1, dabEnabled: true, controlStrategy: 'dab', circulationEnabled: true,
                             circulationOpenPct: circulationPct])
     script.atomicState = atomic
 

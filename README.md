@@ -8,16 +8,15 @@ This app provides comprehensive control of [Flair Smart Vents](https://flair.co/
 Harness the power of Dynamic Airflow Balancing to refine air distribution throughout your home. Achieve optimal temperatures with fewer vent adjustments, extending the lifespan of vent motors and conserving battery life. Benefits include:
 - **Rate of temperature change calculation** in each room for precise vent adjustment.
 - **Reduced adjustments** mean less wear on vent motors and quieter operation.
-- **Minimum airflow compliance** to prevent HVAC issues from insufficient airflow, particularly useful when integrating Flair Smart Vents with traditional vents.
+- **Minimum opening protection for automated balancing**, including systems that mix Flair Smart Vents with conventional vents.
 
 Two strategies are available:
 - **Legacy DAB** — the original strategy; the default for existing installs.
-- **DAB v2 "balance"** — a synchronized-convergence allocator with learned per-room/per-vent efficiency, airflow-limited cross-coupling, an inviolable airflow safety floor, and optional per-room door/occupancy inputs. It is the default for new installs and is parity-gated against a validated reference implementation. DAB v2 also adds opt-in per-room and zone-summary diagnostic devices.
+- **DAB v2 "balance"** — a synchronized-convergence allocator with learned per-room/per-vent efficiency, airflow-limited cross-coupling, an airflow safety floor for automated commands, and optional per-room door/occupancy inputs. It is the default for new installs and is parity-gated against a validated reference implementation. DAB v2 also adds opt-in per-room and zone-summary diagnostic devices.
 
 ### Enhanced Vent Control and Combined Airflow Management
-This integration doesn't just enable remote control over each Flair vent; it smartly manages airflow to ensure your HVAC system operates efficiently without damage. Key features include:
 - **Precise control** over each vent, allowing you to set exact open levels for customized airflow.
-- **Combined airflow management** calculates total airflow from both Smart and conventional vents, ensuring the system meets minimum airflow requirements to safeguard your HVAC system from underperformance or damage.
+- **Combined airflow management** estimates a zone's open capacity from Flair vent positions and configured assumptions about conventional vents.
 
 ### Automation Capabilities
 Unlock advanced automation with Rule Machine in Hubitat, creating rules to automatically control vent positions based on various triggers such as occupancy, time of day, or specific events. Examples include:
@@ -51,6 +50,8 @@ Control and automation are at your fingertips. Each Flair vent appears as an ind
 - Set the **vent opening level** with `setLevel` (0 for closed, 100 for fully open).
 - Manage **room activity** using the `setRoomActive` command to strategically manage airflow based on room usage.
 
+Direct and Rule Machine `setLevel` commands are manual overrides and can reduce airflow below the automated safety floor. DAB v2 estimates open capacity from Flair vent readings and assumed openings for conventional vents. Pending closes reduce that estimate until confirmed. This calculation does not measure physical airflow or duct pressure.
+
 ### Manual mode and the local Puck dial
 
 While Dynamic Airflow Balancing is enabled, it holds your Flair structure in **Manual mode** so it can position vents directly. Manual mode disables Flair's own automation, which means **turning the dial on a Flair Puck no longer changes the room set point** — local Puck setpoint control is unavailable while DAB-managed Manual mode is held. The Flair API exposes no toggle to re-enable the local Puck dial in this state, so this is a documented limitation rather than a configurable option. Set the room set point from Hubitat instead (for example with the per-room target/offset settings or the `setRoomSetpoint` command).
@@ -63,7 +64,7 @@ All settings live in the Flair Vents app page once **Dynamic Airflow Balancing**
 
 - **Choose Thermostat for Vents** — the controlling thermostat for the default zone. The app reads its *operating state* and *setpoint*; room temperatures come from each room's own Flair sensor (or a per-vent override, below).
 - **Control Strategy** — `balance` (DAB v2, default for new installs) or the legacy strategy (default for existing installs until you opt in).
-- **Airflow safety floor (%)** (default 40, range 20–90) — the combined-airflow minimum that protects the HVAC system. Inviolable: every other setting yields to it.
+- **Airflow safety floor (%)** (default 40, range 20–90) — the combined-opening minimum used to authorize automated closing commands. Balancing settings yield to this floor.
 - **Minimum vent opening (%)** (default 0) — every balanced vent is commanded to at least this percentage. The safety floor and the inactive-room close take precedence.
 - **Count of conventional Vents** (0–15) and **Conventional vent assumed open (%)** (default 100) — how many non-Flair vents share the system and how open they are assumed to be; both feed the combined-airflow math behind the safety floor.
 - **Close vents on inactive rooms** (default on) — vents in rooms marked inactive are closed (never below the safety floor).

@@ -104,7 +104,7 @@ class SchedulerSafeRetryDataTest extends Specification {
     }
     def sandbox = new HubitatAppSandbox(APP_FILE)
     script = sandbox.run('api': executorApi, 'validationFlags': VALIDATION_FLAGS,
-      'userSettingValues': ['debugLevel': 1])
+      'userSettingValues': [debugLevel: 1, dabEnabled: true, controlStrategy: 'balance'])
   }
 
   // Simulate Hubitat's scheduler persistence: data maps are serialized to JSON
@@ -119,6 +119,41 @@ class SchedulerSafeRetryDataTest extends Specification {
       getStatus  : { -> 200 },
       getJson    : { -> json },
     ]
+  }
+
+  def 'a zone retry can run after its evaluator completes but rejects an obsolete generation or cycle'() {
+    given:
+    atomicStateMap.putAll([dabV2ConfigGeneration: 3L, cycleSeq: 42L,
+      ventsByRoomId: ['room': ['puck-42']]])
+    stateMap.zones = [office: [assignedVentIds: ['puck-42'], dabV2Cycle: [cycleId: 7L]]]
+    Map context = [strategy: 'balance', scope: 'zone', zoneId: 'office', generation: 3L, owner: 9L, cycleId: 7L]
+    String uri = 'https://api.flair.co/api/vents/puck-42'
+    Map payload = [device: liveChild, targetOpen: 80, floorRequired: true, automation: context]
+
+    when: 'the throttle defers a valid zone command'
+    script.patchDataAsync(uri, 'handleVentPatch', [data: [:]], payload)
+    def retry = schedulerRoundTrip(scheduled.first()[1].data)
+    atomicStateMap.activeRequests = 0
+    script.retryPatchDataAsyncWrapper(retry)
+
+    then: 'the historical global cycle id and expired owner do not block it'
+    httpPatches.size() == 1
+
+    when: 'a new cycle supersedes the command'
+    stateMap.zones.office.dabV2Cycle.cycleId = 8L
+    script.retryPatchDataAsyncWrapper(retry)
+
+    then: 'no stale patch is issued and the floor requirement triggers recomputation'
+    httpPatches.size() == 1
+    scheduled.last()[0] == 'runPromptDabV2Evaluate'
+
+    when: 'a config change and later re-created zone reuse the cycle id'
+    stateMap.zones.office.dabV2Cycle.cycleId = 7L
+    atomicStateMap.dabV2ConfigGeneration = 4L
+    script.retryPatchDataAsyncWrapper(retry)
+
+    then:
+    httpPatches.size() == 1
   }
 
   // ===========================================================================
@@ -175,6 +210,16 @@ class SchedulerSafeRetryDataTest extends Specification {
     opts.overwrite == false
     opts.data.data.deviceId == 'puck-42'
     opts.data.data.device == null
+  }
+
+  def 'a vent retry from an older installation without a provenance marker is discarded'() {
+    when:
+    atomicStateMap.activeRequests = 0
+    script.retryPatchDataAsyncWrapper([uri: 'https://api.flair.co/api/vents/42', callback: 'handleVentPatch',
+      retryCount: 1, body: [data: [:]], data: [deviceId: 'puck-42', targetOpen: 0]])
+
+    then:
+    httpPatches.empty
   }
 
   def 'a throttle-deferred PATCH is sanitized and rehydrated the same way'() {
