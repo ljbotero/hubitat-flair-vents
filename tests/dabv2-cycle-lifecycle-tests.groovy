@@ -317,13 +317,19 @@ class Dabv2CycleLifecycleTest extends Specification {
                                  floorRequiredRooms: (['room1'] as Set)], rooms)
     int afterTwoTargets = dispatched.size()
 
+    and: 'a return to 80% within the same cycle re-dispatches'
+    script.dispatchDabV2Targets([balancing: true, cycleId: 5L, targets: ['room1': 80.0d],
+                                 floorRequiredRooms: (['room1'] as Set)], rooms)
+    int afterReversal = dispatched.size()
+
     and: 'the same 80% target but under a NEW cycle id re-dispatches'
     script.atomicState.cycleSeq = 6L
     script.dispatchDabV2Targets([balancing: true, cycleId: 6L, targets: ['room1': 80.0d],
                                  floorRequiredRooms: (['room1'] as Set)], rooms)
 
-    then: 'each distinct (cycleId,target) produced one command'
+    then: 'each change of target and cycle produced one command'
     afterTwoTargets == 2
-    dispatched.size() == 3
+    afterReversal == 3
+    dispatched.size() == 4
   }
 }

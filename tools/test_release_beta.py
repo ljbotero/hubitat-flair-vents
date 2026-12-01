@@ -10,7 +10,7 @@ import unittest
 from zipfile import ZipFile
 
 from build_bundle import ENTRIES
-from release_beta import APP, BUNDLE_URL, ROOT, set_constants
+from release_beta import APP, BUNDLE_URL, ROOT, hpm_notes, set_constants, write_text_lf
 
 
 class BetaReleaseTest(unittest.TestCase):
@@ -50,6 +50,7 @@ class BetaReleaseTest(unittest.TestCase):
         self.bundle = self.home / "bundles" / "flair-vents.v0.242.zip"
         self.published_bundle = self.bundle.with_name("flair-vents.v0.241.zip")
         self.run_cli(sys.executable, "-X", "utf8", "tools/build_bundle.py", "--version", "0.241")
+        (self.home / "bundles" / "flair-vents.v0.240.zip").write_bytes(b"historical bundle")
         self.run_cli(self.git, "init", "-b", "main")
         self.run_cli(self.git, "add", ".")
         self.run_cli(
@@ -68,12 +69,32 @@ class BetaReleaseTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0 if success else 1, output)
         return output
 
+    def prepare_candidate(self):
+        section = "> Fix zone thermostat control.\n\n### Fixed\n\n- Per-zone airflow protection."
+        set_constants(self.app, ("BETA_VERSION", "APP_VERSION"), "0.242")
+        for _, kind, source in ENTRIES:
+            if kind == "driver":
+                set_constants(self.home / source, ("VERSION",), "0.242")
+        manifest = json.loads(self.manifest.read_text(encoding="utf-8"))
+        manifest.update(betaVersion="0.242", dateReleased="2026-11-29",
+                        betaReleaseNotes=hpm_notes("0.242", section))
+        manifest["bundles"][0].update(
+            betaVersion="0.242", betaLocation=BUNDLE_URL + "flair-vents.v0.242.zip")
+        write_text_lf(self.manifest, json.dumps(manifest, indent=2, ensure_ascii=False) + "\n")
+        self.run_cli(sys.executable, "-X", "utf8", "tools/build_bundle.py", "--version", "0.242")
+        self.run_cli(self.git, "add", "bundles/flair-vents.v0.242.zip")
+        self.run_cli(
+            self.git, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+            "commit", "-m", "Track beta archive",
+        )
+
     def add_release_notes(self):
         self.changelog.write_text(
             "# Changelog\n\n## [0.242] - 2026-11-29 (Beta / Early Release channel)\n\n"
             "> Fix zone thermostat control.\n\n### Fixed\n\n- Per-zone airflow protection.\n",
             encoding="utf-8",
         )
+        self.prepare_candidate()
 
     def prepare(self, *, success=True):
         return self.run_cli(
@@ -81,9 +102,10 @@ class BetaReleaseTest(unittest.TestCase):
             "--notes-file", str(self.notes), success=success,
         )
 
-    def test_auto_bump_keeps_stable_version_and_prebuilt_beta_is_adopted(self):
+    def test_prepared_candidate_keeps_stable_version_and_is_verified_without_mutation(self):
         self.add_release_notes()
-        self.assertIn("needs_commit=true", self.prepare())
+        before = {p.relative_to(self.home): p.read_bytes() for p in self.home.rglob("*") if p.is_file()}
+        self.assertIn("needs_commit=false", self.prepare())
         manifest = json.loads(self.manifest.read_text(encoding="utf-8"))
         self.assertEqual(manifest["betaVersion"], "0.242")
         self.assertEqual(manifest["version"], "0.235")
@@ -94,18 +116,81 @@ class BetaReleaseTest(unittest.TestCase):
         self.assertIn("needs_commit=false", self.prepare())
         self.assertEqual(self.bundle.read_bytes(), original)
         self.assertFalse((self.bundle.parent / "flair-vents.v0.243.zip").exists())
+        after = {p.relative_to(self.home): p.read_bytes() for p in self.home.rglob("*") if p.is_file()}
+        self.assertEqual(after, before)
 
     def test_missing_changelog_fails_before_writing_release_files(self):
+        self.prepare_candidate()
+        before = {p.relative_to(self.home): p.read_bytes() for p in self.home.rglob("*") if p.is_file()}
         self.assertIn("Add exactly one", self.prepare(success=False))
-        self.assertEqual(self.run_cli(self.git, "status", "--porcelain"), "")
-        self.assertFalse(self.bundle.exists())
+        after = {p.relative_to(self.home): p.read_bytes() for p in self.home.rglob("*") if p.is_file()}
+        self.assertEqual(after, before)
+
+    def test_unprepared_beta_is_rejected_without_auto_bump(self):
+        self.add_release_notes()
+        manifest = json.loads(self.manifest.read_text(encoding="utf-8"))
+        manifest["betaVersion"] = "0.241"
+        self.manifest.write_text(json.dumps(manifest), encoding="utf-8")
+        self.assertIn("PR must already carry exactly next beta 0.242", self.prepare(success=False))
+
+    def test_stable_release_metadata_change_is_rejected(self):
+        self.add_release_notes()
+        manifest = json.loads(self.manifest.read_text(encoding="utf-8"))
+        manifest["releaseNotes"] = "Changed stable release"
+        self.manifest.write_text(json.dumps(manifest), encoding="utf-8")
+        self.assertIn("Package identity/required field releaseNotes differs", self.prepare(success=False))
+
+    def test_existing_bundle_replacement_is_rejected(self):
+        self.add_release_notes()
+        historical = self.home / "bundles" / "flair-vents.v0.240.zip"
+        historical.write_bytes(b"tampered")
+        self.assertIn("Base bundle must be preserved byte-for-byte", self.prepare(success=False))
+
+    @unittest.skipUnless(os.name == "posix", "Git symlink mode regression requires POSIX")
+    def test_candidate_bundle_symlink_is_rejected(self):
+        self.add_release_notes()
+        target = self.root / "candidate-target.zip"
+        target.write_bytes(self.bundle.read_bytes())
+        self.bundle.unlink()
+        self.bundle.symlink_to(target)
+        self.run_cli(self.git, "add", "bundles/flair-vents.v0.242.zip")
+        self.run_cli(
+            self.git, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+            "commit", "-m", "Track beta archive symlink",
+        )
+        self.assertIn("regular Git file (mode 100644)", self.prepare(success=False))
+
+    @unittest.skipUnless(os.name == "posix", "Git symlink mode regression requires POSIX")
+    def test_historical_bundle_symlink_replacement_is_rejected(self):
+        self.add_release_notes()
+        historical = self.home / "bundles" / "flair-vents.v0.240.zip"
+        target = self.root / "historical-target.zip"
+        target.write_bytes(historical.read_bytes())
+        historical.unlink()
+        historical.symlink_to(target)
+        self.run_cli(self.git, "add", "bundles/flair-vents.v0.240.zip")
+        self.run_cli(
+            self.git, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+            "commit", "-m", "Replace historical archive with symlink",
+        )
+        self.assertIn("Base bundle must be preserved byte-for-byte", self.prepare(success=False))
+
+    def test_unexpected_bundle_archive_is_rejected(self):
+        self.add_release_notes()
+        (self.home / "bundles" / "flair-vents.v0.999.zip").write_bytes(b"unexpected")
+        self.assertIn("Only the new next-beta ZIP may be added", self.prepare(success=False))
+
+    def test_release_outputs_use_lf_on_windows(self):
+        path = self.root / "lf.txt"
+        write_text_lf(path, "one\ntwo\n")
+        self.assertEqual(path.read_bytes(), b"one\ntwo\n")
 
     def test_extra_archive_entry_is_rejected(self):
         self.add_release_notes()
         self.prepare()
         with ZipFile(self.bundle, "a") as archive:
             archive.writestr("unexpected.groovy", "unexpected")
-        self.assertIn("unexpected, missing, or duplicate entries", self.prepare(success=False))
+        self.assertIn("Candidate bundle must match its Git tree blob", self.prepare(success=False))
 
     def test_archive_from_stale_sources_is_rejected(self):
         self.add_release_notes()
@@ -116,9 +201,10 @@ class BetaReleaseTest(unittest.TestCase):
 
     def test_current_hpm_beta_cannot_be_replaced_under_the_same_url(self):
         self.add_release_notes()
+        candidate = self.bundle.read_bytes()
         self.published_bundle.write_bytes(b"replacement")
         self.assertIn("Refusing to change published beta bundle", self.prepare(success=False))
-        self.assertFalse(self.bundle.exists())
+        self.assertEqual(self.bundle.read_bytes(), candidate)
 
     def test_prebuilt_manifest_date_must_match_changelog(self):
         self.add_release_notes()

@@ -174,7 +174,7 @@ def main():
     os.makedirs(os.path.dirname(out_path), exist_ok=True)
     with zipfile.ZipFile(out_path, "w", zipfile.ZIP_DEFLATED) as zf:
         for arcname, _kind, src in ENTRIES:
-            with open(os.path.join(REPO_ROOT, src), "r") as fh:
+            with open(os.path.join(REPO_ROOT, src), "r", encoding="utf-8", newline=None) as fh:
                 raw = fh.read()
             content = raw
             if minify:

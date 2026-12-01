@@ -24,11 +24,17 @@ class ZoneThermostatSetpointSpec extends Specification {
             Flags.DontRestrictGroovy,
             Flags.DontRequireParseMethodInDevice,
             Flags.AllowWritingToSettings,
-            Flags.AllowReadingNonInputSettings
+            Flags.AllowReadingNonInputSettings,
+            Flags.DontValidateSubscriptions
           ]
 
   private List devices = []
   private List evaluated = []
+  private List subscriptions = []
+  private int unsubscribeCalls = 0
+  private List requested = []
+  private List cadences = []
+  private List polling = []
 
   private Object fakeVent(String dni) {
     Map self = [:]
@@ -40,10 +46,17 @@ class ZoneThermostatSetpointSpec extends Specification {
   }
 
   // Celsius thermostat, so expected values are setpoint -/+ the 0.7 offset.
-  private Map fakeThermostat(Number cooling, Number heating, String operatingState) {
+  private ChildDeviceWrapper fakeThermostat(Number cooling, Number heating, String operatingState,
+                                             String deviceId = 'thermostat') {
     Map attrs = [coolingSetpoint: cooling, heatingSetpoint: heating,
-                 thermostatOperatingState: operatingState, thermostatFanMode: 'auto']
-    return [currentValue: { String name -> attrs[name] }]
+                 thermostatSetpoint: cooling, thermostatOperatingState: operatingState,
+                 thermostatFanMode: 'auto']
+    Map self = [currentValue: { Object... args -> attrs[args[0]] }]
+    self.getId = { -> deviceId }
+    self.getDeviceNetworkId = { -> deviceId }
+    self.hasAttribute = { Object... a -> attrs.containsKey(a[0]) }
+    self.getSupportedAttributes = { -> attrs.keySet() as List }
+    return self as ChildDeviceWrapper
   }
 
   // Builds the app and records what each zone evaluation is handed. Room-data
@@ -60,6 +73,11 @@ class ZoneThermostatSetpointSpec extends Specification {
       _ * getLog() >> log
       _ * getChildDevices() >> devices
       _ * getChildDevice(_) >> { String id -> devices.find { it.getDeviceNetworkId() == id } }
+      _ * subscribe(*_) >> { Object... args ->
+        List call = args.length == 1 && args[0] instanceof List ? (List) args[0] : args.toList()
+        subscriptions << call
+      }
+      _ * unsubscribe() >> { unsubscribeCalls++ }
     }
     def script = new HubitatAppSandbox(APP_FILE).run('api': executorApi,
       'validationFlags': VALIDATION_FLAGS,
@@ -76,6 +94,12 @@ class ZoneThermostatSetpointSpec extends Specification {
     script.metaClass.withDabV2EvalGuard = { seq, Closure body -> body() }
     script.metaClass.dispatchDabV2Targets = { Map result, List rooms -> }
     script.metaClass.publishDabV2Diagnostics = { Map result, List rooms, model, BigDecimal sp -> }
+    script.metaClass.requestDabV2Evaluation = { Integer delay -> requested << delay }
+    script.metaClass.scheduleDabV2EvaluateCadence = { boolean active -> cadences << active }
+    script.metaClass.updateDevicePollingInterval = { Integer minutes -> polling << minutes }
+    script.metaClass.now = { -> 100000L }
+    script.metaClass.getDabV2CirculationEnabled = { -> true }
+    script.metaClass.getDabV2CirculationDebounceSec = { -> 10 }
     return script
   }
 
@@ -132,6 +156,94 @@ class ZoneThermostatSetpointSpec extends Specification {
     then:
     evaluated.size() == 2
     evaluated.every { it.setpoint == 23.3G }
+  }
+
+  def 'DAB v2 subscription and reconciliation register selected devices and replace the old zone thermostat'() {
+    given:
+    def master = fakeThermostat(24, 20, 'idle', 'master')
+    def upstairs = fakeThermostat(22, 18, 'heating', 'upstairs')
+    def script = buildScript([
+      dabEnabled: true,
+      controlStrategy: 'balance',
+      thermostat1: master,
+      zoneThermostat_upstairs: upstairs
+    ], twoZones())
+    List initialSubscriptions
+    int firstUnsubscribeCount
+    Set initialThermostatIds
+
+    when:
+    script.subscribeDabV2Thermostats()
+    script.reconcileDabV2Thermostats()
+    initialSubscriptions = new ArrayList(subscriptions)
+    firstUnsubscribeCount = unsubscribeCalls
+    initialThermostatIds = script.dabV2ControllingThermostats().keySet() as Set
+    def replacement = fakeThermostat(23, 19, 'cooling', 'replacement')
+    script.settings.zoneThermostat_upstairs = replacement
+    script.reconcileDabV2Thermostats()
+
+    then:
+    initialThermostatIds == (['master', 'upstairs'] as Set)
+    initialSubscriptions.size() == 20
+    initialSubscriptions.count { it[0].getId() == 'master' } == 10
+    initialSubscriptions.count { it[0].getId() == 'upstairs' } == 10
+    initialSubscriptions.count { it[1] == 'thermostatOperatingState' && it[2] == 'dabV2ThermostatOperatingStateHandler' } == 4
+    initialSubscriptions.count { it[1] == 'thermostatFanMode' && it[2] == 'dabV2ThermostatFanModeHandler' } == 4
+    initialSubscriptions.count { it[1] in ['heatingSetpoint', 'coolingSetpoint', 'thermostatSetpoint'] && it[2] == 'dabV2ThermostatSetpointHandler' } == 12
+    firstUnsubscribeCount == 1
+    requested == [script.POST_STATE_CHANGE_DELAY_MS, script.POST_STATE_CHANGE_DELAY_MS]
+    (script.dabV2ControllingThermostats().keySet() as Set) == (['master', 'replacement'] as Set)
+    unsubscribeCalls == 2
+    subscriptions.size() == 30
+    subscriptions.count { it[0].getId() == 'upstairs' } == 10
+    subscriptions.count { it[0].getId() == 'replacement' } == 5
+  }
+
+  def 'reconciliation does not alter subscriptions while DAB is disabled or the legacy strategy is selected'() {
+    given:
+    def thermostat = fakeThermostat(24, 20, 'idle', 'master')
+    def disabled = buildScript([dabEnabled: false, controlStrategy: 'balance', thermostat1: thermostat], twoZones())
+    def legacy = buildScript([dabEnabled: true, controlStrategy: 'dab', thermostat1: thermostat], twoZones())
+
+    when:
+    disabled.reconcileDabV2Thermostats()
+    legacy.reconcileDabV2Thermostats()
+
+    then:
+    subscriptions.empty
+    unsubscribeCalls == 0
+  }
+
+  def 'stale thermostat events are ignored and current thermostat events refresh cadence and evaluate'() {
+    given:
+    def master = fakeThermostat(24, 20, 'heating', 'master')
+    def script = buildScript([dabEnabled: true, controlStrategy: 'balance', thermostat1: master], twoZones())
+
+    when:
+    script.dabV2ThermostatOperatingStateHandler([deviceId: 'removed-thermostat', value: 'idle'])
+    script.dabV2ThermostatOperatingStateHandler([deviceId: 'master', value: 'heating'])
+    script.dabV2ThermostatSetpointHandler([deviceId: 'removed-thermostat'])
+    script.dabV2ThermostatFanModeHandler([deviceId: 'removed-thermostat'])
+
+    then:
+    cadences == [true]
+    requested == [script.POST_STATE_CHANGE_DELAY_MS]
+  }
+
+  def 'setpoint and fan mode events request evaluation while operating state selects active cadence'() {
+    given:
+    def master = fakeThermostat(24, 20, 'idle', 'master')
+    def script = buildScript([dabEnabled: true, controlStrategy: 'balance', thermostat1: master], twoZones())
+
+    when:
+    script.dabV2ThermostatSetpointHandler([deviceId: 'master'])
+    script.dabV2ThermostatFanModeHandler([deviceId: 'master'])
+    script.dabV2ThermostatOperatingStateHandler([deviceId: 'master', value: 'heating'])
+
+    then:
+    requested == [script.POST_STATE_CHANGE_DELAY_MS, script.POST_STATE_CHANGE_DELAY_MS, script.POST_STATE_CHANGE_DELAY_MS]
+    cadences == [false]
+    polling == [script.POLLING_INTERVAL_IDLE]
   }
 
   def 'a stale thermostat snapshot in zone state does not override the master'() {

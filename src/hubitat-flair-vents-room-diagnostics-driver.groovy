@@ -21,7 +21,7 @@ import groovy.transform.Field
 
 // Driver version string, surfaced on the device detail page so it can be
 // reported in support requests (R7.1, R7.4, R7.5).
-@Field static final String VERSION = '0.240'
+@Field static final String VERSION = '0.242'
 
 // Opt-in DAB v2 observability surface (R13.3/R14.6): ONE device per managed
 // room, created and updated by the parent Flair Vents app on every DAB v2

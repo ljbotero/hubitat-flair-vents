@@ -345,4 +345,20 @@ class Dabv2AdaptiveCadenceTest extends Specification {
     prompts == 1
     atomicStateMap.dabV2Sequence == null
   }
+  def 'legacy changes monitoring interval with DAB disabled without starting vent control'() {
+    given:
+    def script = buildScript([controlStrategy: 'dab', dabEnabled: false])
+    List polling = []
+    script.metaClass.updateDevicePollingInterval = { Integer minutes -> polling << minutes }
+
+    when:
+    script.thermostat1ChangeStateHandler([value: 'heating'])
+    script.thermostat1ChangeStateHandler([value: 'idle'])
+
+    then:
+    polling == [3, 10]
+    atomicStateMap.thermostat1State == null
+    runInMillisCalls.empty
+  }
+
 }

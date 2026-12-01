@@ -212,6 +212,16 @@ class SchedulerSafeRetryDataTest extends Specification {
     opts.data.data.device == null
   }
 
+  def 'a vent retry from an older installation without a provenance marker is discarded'() {
+    when:
+    atomicStateMap.activeRequests = 0
+    script.retryPatchDataAsyncWrapper([uri: 'https://api.flair.co/api/vents/42', callback: 'handleVentPatch',
+      retryCount: 1, body: [data: [:]], data: [deviceId: 'puck-42', targetOpen: 0]])
+
+    then:
+    httpPatches.empty
+  }
+
   def 'a throttle-deferred PATCH is sanitized and rehydrated the same way'() {
     when: 'a vent PATCH defers at 8/8'
     script.patchDataAsync('https://api.flair.co/api/vents/42', 'handleVentPatch',

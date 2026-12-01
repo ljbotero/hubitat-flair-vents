@@ -106,13 +106,80 @@ def check_manifest(manifest):
         raise ValueError(f"HPM beta release notes must start with '{version} (beta): '")
 
 
+def write_text_lf(path, text):
+    """Write UTF-8 text with stable LF newlines on every host platform."""
+    with path.open("w", encoding="utf-8", newline="\n") as stream:
+        stream.write(text)
+
+
+def git_regular_blob(git, revision, relative_path):
+    """Return a tracked regular file's blob bytes; reject symlinks and other modes."""
+    entries = subprocess.check_output(  # nosec B603
+        [git, "ls-tree", "-z", revision, "--", relative_path], cwd=ROOT,
+    ).split(b"\0")
+    matches = []
+    for entry in entries:
+        if not entry:
+            continue
+        metadata, path = entry.split(b"\t", 1)
+        mode, object_type, object_id = metadata.decode("ascii").split()
+        if path.decode("utf-8") == relative_path:
+            matches.append((mode, object_type, object_id))
+    if len(matches) != 1:
+        raise ValueError(f"Bundle must be tracked in Git at {revision}: {relative_path}")
+    mode, object_type, object_id = matches[0]
+    if mode != "100644" or object_type != "blob":
+        raise ValueError(f"Bundle must be a regular Git file (mode 100644): {relative_path}")
+    return subprocess.check_output(  # nosec B603
+        [git, "cat-file", "blob", object_id], cwd=ROOT,
+    )
+
+
+def check_base_integrity(git, base, base_manifest, manifest, next_beta):
+    """Constrain beta metadata and bundle changes against the exact PR base."""
+    base_bundle, = base_manifest["bundles"]
+    bundle, = manifest["bundles"]
+    mutable_top = {"betaVersion", "betaReleaseNotes", "dateReleased"}
+    mutable_bundle = {"betaVersion", "betaLocation"}
+    for field in (set(base_manifest) | set(manifest)) - {"bundles"}:
+        if field not in mutable_top and manifest.get(field) != base_manifest.get(field):
+            raise ValueError(f"Package identity/required field {field} differs from the base manifest")
+    for field in set(base_bundle) | set(bundle):
+        if field not in mutable_bundle and bundle.get(field) != base_bundle.get(field):
+            raise ValueError(f"Bundle identity/required field {field} differs from the base manifest")
+    if manifest.get("betaVersion") != next_beta or bundle.get("betaVersion") != next_beta:
+        raise ValueError(f"PR must carry exactly the next beta version {next_beta}")
+    expected_location = BUNDLE_URL + bundle_name(next_beta)
+    if bundle.get("betaLocation") != expected_location:
+        raise ValueError(f"HPM beta bundle URL must be {expected_location}")
+
+    listing = subprocess.check_output(  # nosec B603
+        [git, "ls-tree", "-r", "--name-only", base, "--", "bundles"], cwd=ROOT,
+    ).decode("utf-8").splitlines()
+    base_zips = [name for name in listing if name.lower().endswith(".zip")]
+    allowed = f"bundles/{bundle_name(next_beta)}"
+    if allowed in base_zips:
+        raise ValueError(f"Next beta archive {allowed} already exists in the base tree")
+    for name in base_zips:
+        path = ROOT / name
+        base_blob = git_regular_blob(git, base, name)
+        if path.is_symlink() or not path.is_file() or path.read_bytes() != base_blob:
+            raise ValueError(f"Base bundle must be preserved byte-for-byte: {name}")
+    current_zips = [p.relative_to(ROOT).as_posix() for p in (ROOT / "bundles").glob("*.zip")]
+    unexpected = sorted(set(current_zips) - set(base_zips) - {allowed})
+    if unexpected:
+        raise ValueError(f"Only the new next-beta ZIP may be added: {', '.join(unexpected)}")
+    for name in current_zips:
+        git_regular_blob(git, "HEAD", name)
+
+
 def set_constants(path, names, version):
     old = path.read_text(encoding="utf-8")
     new = old
     for name in names:
         match = version_constant(new, name)
         new = new[:match.start(2)] + version + new[match.end(2):]
-    path.write_text(new, encoding="utf-8")
+    write_text_lf(path, new)
 
 
 def hpm_notes(version, section):
@@ -136,53 +203,38 @@ def prepare(base, notes_file):
     previous = base_manifest["betaVersion"]
     current = manifest["betaVersion"]
     version = next_version(previous)
-    if current not in (previous, version):
-        raise ValueError(f"Expected beta {previous} or {version} for this update, found {current}")
+    if current != version:
+        raise ValueError(f"PR must already carry exactly next beta {version}; found {current}")
     published_on, section = read_changelog(version)
     check_manifest(base_manifest)
     previous_archive = Path("bundles") / bundle_name(previous)
-    published_bundle = subprocess.check_output(  # nosec B603
-        [git, "show", f"{base}:{previous_archive.as_posix()}"], cwd=ROOT,
-    )
-    if (ROOT / previous_archive).read_bytes() != published_bundle:
+    published_bundle = git_regular_blob(git, base, previous_archive.as_posix())
+    if (ROOT / previous_archive).is_symlink() or (ROOT / previous_archive).read_bytes() != published_bundle:
         raise ValueError(f"Refusing to change published beta bundle {previous_archive.name}")
 
     archive = ROOT / "bundles" / bundle_name(version)
-    needs_commit = current == previous
-    if needs_commit:
-        check_manifest(manifest)
-        if archive.exists():
-            raise ValueError(f"Refusing to overwrite existing {archive.name}")
-        set_constants(APP, ("BETA_VERSION", "APP_VERSION"), version)
-        for path in DRIVERS:
-            set_constants(path, ("VERSION",), version)
-        manifest.update(
-            betaVersion=version, dateReleased=published_on,
-            betaReleaseNotes=hpm_notes(version, section),
-        )
-        bundle, = manifest["bundles"]
-        bundle["betaVersion"] = version
-        bundle["betaLocation"] = BUNDLE_URL + archive.name
-        MANIFEST.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-        # The local builder takes the numeric version validated above.
-        subprocess.run(  # nosec B603
-            [sys.executable, "-X", "utf8", "tools/build_bundle.py", "--version", version],
-            cwd=ROOT,
-            check=True,
-        )
+    check_manifest(manifest)
+    check_base_integrity(git, base, base_manifest, manifest, version)
+    if not archive.is_file():
+        raise ValueError(f"PR must include the verified next-beta ZIP {archive.name}; automatic post-merge builds are disabled")
+    candidate_blob = git_regular_blob(git, "HEAD", archive.relative_to(ROOT).as_posix())
+    if archive.is_symlink() or archive.read_bytes() != candidate_blob:
+        raise ValueError(f"Candidate bundle must match its Git tree blob: {archive.name}")
+    if manifest.get("betaReleaseNotes") != hpm_notes(version, section):
+        raise ValueError("HPM beta release notes must match the beta changelog summary")
     check_manifest(manifest)
     if manifest.get("dateReleased") != published_on:
         raise ValueError("HPM release date must match the beta changelog")
     check_constants(manifest)
     verify_bundle(version, archive)
-    notes_file.write_text(section + "\n", encoding="utf-8")
+    write_text_lf(notes_file, section + "\n")
     result = (
         f"version={version}\n"
         f"bundle={archive.relative_to(ROOT).as_posix()}\n"
-        f"needs_commit={str(needs_commit).lower()}\n"
+        "needs_commit=false\n"
     )
     if output := os.environ.get("GITHUB_OUTPUT"):
-        with open(output, "a", encoding="utf-8") as stream:
+        with open(output, "a", encoding="utf-8", newline="\n") as stream:
             stream.write(result)
     print(result, end="")
 
