@@ -1,22 +1,22 @@
 {
   "packageName": "Flair Vents",
   "author": "Jaime Botero",
-  "version": "0.235",
+  "version": "0.242",
   "betaVersion": "0.242",
-  "dateReleased": "2026-11-29",
+  "dateReleased": "2026-12-16",
   "minimumHEVersion": "0.0.1",
   "documentationLink": "https://github.com/ljbotero/hubitat-flair-vents/blob/main/README.md",
   "communityLink": "https://community.hubitat.com/t/new-control-flair-vents-with-hubitat-free-open-source-app-and-driver/132728",
-  "releaseNotes": "0.235 (stable): Flair Vents integration with the established Dynamic Airflow Balancing strategy and the latest reviewed fixes. Delivered as a single Hubitat Bundle (app + Flair vents driver).",
-  "betaReleaseNotes": "0.242 (beta): DAB v2 uses each zone's selected thermostat for its operating state and setpoint. Thanks to [mluckolson](https://github.com/mluckolson) for [PR #9](https://github.com/ljbotero/hubitat-flair-vents/pull/9).",
+  "releaseNotes": "0.242 (stable): DAB v2 uses each zone's selected thermostat for its operating state and setpoint. Thanks to [mluckolson](https://github.com/mluckolson) for [PR #9](https://github.com/ljbotero/hubitat-flair-vents/pull/9).",
+  "betaReleaseNotes": "0.242 (beta): Promoted to stable on 2026-12-16. DAB v2 uses each zone's selected thermostat for its operating state and setpoint. Thanks to [mluckolson](https://github.com/mluckolson) for [PR #9](https://github.com/ljbotero/hubitat-flair-vents/pull/9).",
   "bundles": [
     {
       "id": "ea8e04e7-4f58-4ac7-950a-dfafb59cd734",
       "name": "Flair Vents",
       "namespace": "bot.flair",
-      "version": "0.235",
+      "version": "0.242",
       "betaVersion": "0.242",
-      "location": "https://raw.githubusercontent.com/ljbotero/hubitat-flair-vents/main/bundles/flair-vents.v0.235.zip",
+      "location": "https://raw.githubusercontent.com/ljbotero/hubitat-flair-vents/main/bundles/flair-vents.v0.242.zip",
       "betaLocation": "https://raw.githubusercontent.com/ljbotero/hubitat-flair-vents/main/bundles/flair-vents.v0.242.zip",
       "required": true
     }
